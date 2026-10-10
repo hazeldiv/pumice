@@ -9,7 +9,7 @@ const webui = path.join(root, "webui");
 const tsxCli = path.join(webui, "node_modules", "tsx", "dist", "cli.mjs");
 const port = Number(process.env.V1_PORT ?? 8788);
 const base = `http://127.0.0.1:${port}`;
-const MODEL = "Qwen3.5-2B-1.6gb.hqm";
+const MODEL = "Qwen3.5-2B-BF16.gguf";
 
 let server = null;
 let failures = 0;

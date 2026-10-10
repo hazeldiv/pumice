@@ -14,10 +14,10 @@ layout(set = 0, binding = 1) readonly restrict buffer MatrixB { vec4 gamma[]; };
 layout(set = 0, binding = 2) readonly restrict buffer MatrixC { uvec4 gate[]; };
 layout(set = 0, binding = 3) readonly restrict buffer MatrixD { uvec4 up[]; };
 layout(set = 0, binding = 4) writeonly restrict buffer MatrixE { float y[]; };
-layout(set = 0, binding = 5) readonly restrict buffer MatrixF { uvec2 scaleGate[]; };
-layout(set = 0, binding = 6) readonly restrict buffer MatrixG { uvec2 zeroPointGate[]; };
-layout(set = 0, binding = 7) readonly restrict buffer MatrixH { uvec2 scaleUp[]; };
-layout(set = 0, binding = 8) readonly restrict buffer MatrixI { uvec2 zeroPointUp[]; };
+layout(set = 0, binding = 5) readonly restrict buffer MatrixF { float16_t scaleGate[]; };
+layout(set = 0, binding = 6) readonly restrict buffer MatrixG { float16_t zeroPointGate[]; };
+layout(set = 0, binding = 7) readonly restrict buffer MatrixH { float16_t scaleUp[]; };
+layout(set = 0, binding = 8) readonly restrict buffer MatrixI { float16_t zeroPointUp[]; };
 layout(set = 0, binding = 9) readonly restrict buffer InvRms { float invRms[]; };
 
 shared vec4 Asub[4][TS];
@@ -29,10 +29,6 @@ const uvec4 highShifts = uvec4(16, 20, 24, 28);
 
 vec4 unpackInt4x4(uint packedComponent, uvec4 shiftOffsets) {
     return vec4(uvec4(packedComponent) >> shiftOffsets & uvec4(0xF));
-}
-
-vec4 unpackFp16x4(uvec2 v) {
-    return vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y));
 }
 
 void main() {
@@ -56,26 +52,30 @@ void main() {
         }
         if (tid < 32) {
             uint c = tid;
-            uint g = (nBase + c) / dims.block;
+            uint g = (t * 16u) / dims.block;
+            float sg = float(scaleGate[g * dims.N + nBase + c]);
+            float zg = float(zeroPointGate[g * dims.N + nBase + c]);
             uvec4 rawGate = gate[(t / 2) * dims.N + nBase + c];
             bool hi = ((t & 1) == 1);
             uint c0 = hi ? rawGate.z : rawGate.x;
             uint c1 = hi ? rawGate.w : rawGate.y;
-            BgSub[0][c] = unpackInt4x4(c0, lowShifts)  * unpackFp16x4(scaleGate[g*(dims.K/vec)+t*4+0]) - unpackFp16x4(zeroPointGate[g*(dims.K/vec)+t*4+0]);
-            BgSub[1][c] = unpackInt4x4(c0, highShifts) * unpackFp16x4(scaleGate[g*(dims.K/vec)+t*4+1]) - unpackFp16x4(zeroPointGate[g*(dims.K/vec)+t*4+1]);
-            BgSub[2][c] = unpackInt4x4(c1, lowShifts)  * unpackFp16x4(scaleGate[g*(dims.K/vec)+t*4+2]) - unpackFp16x4(zeroPointGate[g*(dims.K/vec)+t*4+2]);
-            BgSub[3][c] = unpackInt4x4(c1, highShifts) * unpackFp16x4(scaleGate[g*(dims.K/vec)+t*4+3]) - unpackFp16x4(zeroPointGate[g*(dims.K/vec)+t*4+3]);
+            BgSub[0][c] = unpackInt4x4(c0, lowShifts)  * sg - zg;
+            BgSub[1][c] = unpackInt4x4(c0, highShifts) * sg - zg;
+            BgSub[2][c] = unpackInt4x4(c1, lowShifts)  * sg - zg;
+            BgSub[3][c] = unpackInt4x4(c1, highShifts) * sg - zg;
         } else if (tid < 64) {
             uint c = tid - 32;
-            uint g = (nBase + c) / dims.block;
+            uint g = (t * 16u) / dims.block;
+            float su = float(scaleUp[g * dims.N + nBase + c]);
+            float zu = float(zeroPointUp[g * dims.N + nBase + c]);
             uvec4 rawUp = up[(t / 2) * dims.N + nBase + c];
             bool hi = ((t & 1) == 1);
             uint d0 = hi ? rawUp.z : rawUp.x;
             uint d1 = hi ? rawUp.w : rawUp.y;
-            BuSub[0][c] = unpackInt4x4(d0, lowShifts)  * unpackFp16x4(scaleUp[g*(dims.K/vec)+t*4+0]) - unpackFp16x4(zeroPointUp[g*(dims.K/vec)+t*4+0]);
-            BuSub[1][c] = unpackInt4x4(d0, highShifts) * unpackFp16x4(scaleUp[g*(dims.K/vec)+t*4+1]) - unpackFp16x4(zeroPointUp[g*(dims.K/vec)+t*4+1]);
-            BuSub[2][c] = unpackInt4x4(d1, lowShifts)  * unpackFp16x4(scaleUp[g*(dims.K/vec)+t*4+2]) - unpackFp16x4(zeroPointUp[g*(dims.K/vec)+t*4+2]);
-            BuSub[3][c] = unpackInt4x4(d1, highShifts) * unpackFp16x4(scaleUp[g*(dims.K/vec)+t*4+3]) - unpackFp16x4(zeroPointUp[g*(dims.K/vec)+t*4+3]);
+            BuSub[0][c] = unpackInt4x4(d0, lowShifts)  * su - zu;
+            BuSub[1][c] = unpackInt4x4(d0, highShifts) * su - zu;
+            BuSub[2][c] = unpackInt4x4(d1, lowShifts)  * su - zu;
+            BuSub[3][c] = unpackInt4x4(d1, highShifts) * su - zu;
         }
         barrier();
         #pragma unroll

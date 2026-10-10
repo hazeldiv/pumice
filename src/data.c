@@ -143,40 +143,38 @@ QuantizedData getDataQ4(int seed, int M, int N) {
     q.group_size = 256;
     q.type       = QUANT_Q4_256;
 
-    int blocks_per_row = (N + q.group_size - 1) / q.group_size;
-    int blocks_count   = M * blocks_per_row;
+    int groups       = (M + q.group_size - 1) / q.group_size;
+    int blocks_count = N * groups;
 
-    q.data   = (uint8_t*)malloc(sizeof(uint8_t) * M * N / 2);
+    q.data   = (uint8_t*)calloc((size_t)M * N / 2, 1);
     q.scale  = (float*)malloc(sizeof(float) * blocks_count);
     q.z      = (float*)malloc(sizeof(float) * blocks_count);
 
-    for (int i = 0; i < M; i++) {
-        for (int bj = 0; bj < blocks_per_row; bj++) {
+    for (int j = 0; j < N; j++) {
+        for (int g = 0; g < groups; g++) {
             float min_val = 1e9f;
             float max_val = -1e9f;
 
-            int base_j = bj * q.group_size;
+            int base_i = g * q.group_size;
             for (int k = 0; k < q.group_size; k++) {
-                int j = base_j + k;
-                if (j >= N) break;
+                int i = base_i + k;
+                if (i >= M) break;
                 float val = get_pseudo_random(i, j, seed);
                 if (val < min_val) min_val = val;
                 if (val > max_val) max_val = val;
             }
-            
-            int block_idx = bj * M + i;
+
+            int block_idx = g * N + j;
             q.scale[block_idx] = (max_val - min_val) / 15.0f;
             q.z[block_idx] = -min_val;
 
-            for (int k = 0; k < q.group_size; k += 2) {
-                int j0 = base_j + k;
-                int j1 = base_j + k + 1;
-
-                uint8_t q0 = (uint8_t)roundf((get_pseudo_random(i, j0, seed) + q.z[block_idx]) / q.scale[block_idx]);
-                uint8_t q1 = (j1 < N) ? (uint8_t)roundf((get_pseudo_random(i, j1, seed) + q.z[block_idx]) / q.scale[block_idx]) : 0;
-
-                int packed_idx = i * (N / 2) + (bj * q.group_size + k) / 2;
-                q.data[packed_idx] = ((q0 & 0x0F) << 4) | ((q1 & 0x0F) << 0);
+            for (int k = 0; k < q.group_size; k++) {
+                int i = base_i + k;
+                if (i >= M) break;
+                uint8_t v = (uint8_t)roundf((get_pseudo_random(i, j, seed) + q.z[block_idx]) / q.scale[block_idx]);
+                int byte_i = i * (N / 2) + j / 2;
+                if (j & 1) q.data[byte_i] |= (uint8_t)(v & 0x0F);
+                else       q.data[byte_i] |= (uint8_t)((v & 0x0F) << 4);
             }
         }
     }
@@ -254,36 +252,36 @@ QuantizedData quantizeDataQ4(const float* A, int M, int N, QuantType q) {
     qd.group_size = quant_block(q);
     qd.type = q;
 
-    int blocks_per_row = (N + qd.group_size - 1) / qd.group_size;
-    int blocks_count = M * blocks_per_row;
+    int groups = (M + qd.group_size - 1) / qd.group_size;
+    int blocks_count = N * groups;
 
-    qd.data = (uint8_t*)malloc(sizeof(uint8_t) * M * N / 2);
+    qd.data = (uint8_t*)calloc((size_t)M * N / 2, 1);
     qd.scale = (float*)malloc(sizeof(float) * blocks_count);
     qd.z = (float*)malloc(sizeof(float) * blocks_count);
 
-    for (int i = 0; i < M; i++) {
-        for (int bj = 0; bj < blocks_per_row; bj++) {
+    for (int n = 0; n < N; n++) {
+        for (int g = 0; g < groups; g++) {
             float min_val = 1e9f;
             float max_val = -1e9f;
-            int base_j = bj * qd.group_size;
+            int base_i = g * qd.group_size;
             for (int k = 0; k < qd.group_size; k++) {
-                int j = base_j + k;
-                if (j >= N) break;
-                float val = A[i * N + j];
+                int i = base_i + k;
+                if (i >= M) break;
+                float val = A[i * N + n];
                 if (val < min_val) min_val = val;
                 if (val > max_val) max_val = val;
             }
-            int block_idx = bj * M + i;
+            int block_idx = g * N + n;
             qd.scale[block_idx] = (max_val - min_val) / 15.0f;
             qd.z[block_idx] = -min_val;
 
-            for (int k = 0; k < qd.group_size; k += 2) {
-                int j0 = base_j + k;
-                int j1 = base_j + k + 1;
-                uint8_t v0 = (uint8_t)clampf(roundf((A[i * N + j0] + qd.z[block_idx]) / qd.scale[block_idx]), 0.0f, 15.0f);
-                uint8_t v1 = (j1 < N) ? (uint8_t)clampf(roundf((A[i * N + j1] + qd.z[block_idx]) / qd.scale[block_idx]), 0.0f, 15.0f) : 0;
-                int packed_idx = i * (N / 2) + (bj * qd.group_size + k) / 2;
-                qd.data[packed_idx] = ((v0 & 0x0F) << 4) | (v1 & 0x0F);
+            for (int k = 0; k < qd.group_size; k++) {
+                int i = base_i + k;
+                if (i >= M) break;
+                uint8_t v = (uint8_t)clampf(roundf((A[i * N + n] + qd.z[block_idx]) / qd.scale[block_idx]), 0.0f, 15.0f);
+                int byte_i = i * (N / 2) + n / 2;
+                if (n & 1) qd.data[byte_i] |= (uint8_t)(v & 0x0F);
+                else       qd.data[byte_i] |= (uint8_t)((v & 0x0F) << 4);
             }
         }
     }

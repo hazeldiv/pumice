@@ -38,8 +38,8 @@ def _model_kind(path):
         suffix = p.suffix.lower()
         if suffix == ".gguf":
             return "gguf"
-        if suffix == ".hqm":
-            return "hqm"
+        if suffix == ".pumice":
+            return "pumice"
         if suffix == ".safetensors":
             return "safetensors"
         return "unknown"
@@ -177,41 +177,41 @@ def read_gguf_info(path):
     }
 
 
-def _read_hqm_i32(path, tensors, data_offset, name):
+def _read_pumice_i32(path, tensors, data_offset, name):
     if name not in tensors:
         return []
-    raw = pumice_llm.hqm_read_tensor(path, tensors, data_offset, name)
+    raw = pumice_llm.pumice_read_tensor(path, tensors, data_offset, name)
     if len(raw) % 4 != 0:
         return []
     return list(struct.unpack("<%di" % (len(raw) // 4), raw))
 
 
-def read_hqm_info(path):
+def read_pumice_info(path):
     path = Path(path)
-    kvs, tensors, data_offset = pumice_llm.hqm_meta(path)
-    types = _read_hqm_i32(path, tensors, data_offset, "config.layer_type")
-    aq = _read_hqm_i32(path, tensors, data_offset, "config.layer_attn_quant")
-    fq = _read_hqm_i32(path, tensors, data_offset, "config.layer_ffn_quant")
-    max_ctx = int(kvs.get("hqm.max_ctx", DEFAULT_MAX_CTX) or DEFAULT_MAX_CTX)
+    kvs, tensors, data_offset = pumice_llm.pumice_meta(path)
+    types = _read_pumice_i32(path, tensors, data_offset, "config.layer_type")
+    aq = _read_pumice_i32(path, tensors, data_offset, "config.layer_attn_quant")
+    fq = _read_pumice_i32(path, tensors, data_offset, "config.layer_ffn_quant")
+    max_ctx = int(kvs.get("pumice.max_ctx", DEFAULT_MAX_CTX) or DEFAULT_MAX_CTX)
     return {
-        "kind": "hqm",
+        "kind": "pumice",
         "path": str(path),
         "dir": str(path.parent),
         "ok": True,
         "errors": [],
         "warnings": [],
-        "layers": int(kvs.get("hqm.layer_count", 0) or 0),
+        "layers": int(kvs.get("pumice.layer_count", 0) or 0),
         "layer_types": [_TYPE_BY_VALUE.get(v, "") for v in types],
         "attn_quants": [_QUANT_BY_VALUE.get(v, "fp16") for v in aq],
         "ffn_quants": [_QUANT_BY_VALUE.get(v, "fp16") for v in fq],
-        "embed": _QUANT_BY_VALUE.get(int(kvs.get("hqm.embed_quant", 16) or 16), "fp16"),
-        "lm_head": _QUANT_BY_VALUE.get(int(kvs.get("hqm.lm_head_quant", 16) or 16), "fp16"),
+        "embed": _QUANT_BY_VALUE.get(int(kvs.get("pumice.embed_quant", 16) or 16), "fp16"),
+        "lm_head": _QUANT_BY_VALUE.get(int(kvs.get("pumice.lm_head_quant", 16) or 16), "fp16"),
         "max_ctx": max_ctx,
         "max_pos": max_ctx,
-        "prefill_chunk": int(kvs.get("hqm.prefill_chunk", DEFAULT_PREFILL) or DEFAULT_PREFILL),
-        "experts": int(kvs.get("hqm.experts", 0) or 0),
+        "prefill_chunk": int(kvs.get("pumice.prefill_chunk", DEFAULT_PREFILL) or DEFAULT_PREFILL),
+        "experts": int(kvs.get("pumice.experts", 0) or 0),
         "name": str(kvs.get("general.name", path.stem)),
-        "tied": bool(kvs.get("hqm.tied", 0)),
+        "tied": bool(kvs.get("pumice.tied", 0)),
         "first_shard": None,
         "quant_baked": True,
     }
@@ -256,7 +256,7 @@ def _probe(path):
         elif kind == "gguf":
             info = read_gguf_info(path)
         else:
-            info = read_hqm_info(path)
+            info = read_pumice_info(path)
     except Exception as exc:
         return {"kind": kind, "path": path, "ok": False, "errors": [str(exc)],
                 "warnings": [], "layers": 0, "layer_types": []}
@@ -307,7 +307,7 @@ def on_model_change(path):
     info = _probe(path)
     _ENGINE["info"] = info
     rows = _layer_rows(info)
-    locked = info.get("kind") == "hqm"
+    locked = info.get("kind") == "pumice"
     tied = bool(info.get("tied", False))
     experts = int(info.get("experts", 0) or 0)
     max_ctx = int(info.get("max_ctx", DEFAULT_MAX_CTX) or DEFAULT_MAX_CTX)
@@ -372,7 +372,7 @@ def _native_pick(kind):
         call = "filedialog.askdirectory(parent=r)"
     else:
         call = ("filedialog.askopenfilename(parent=r, filetypes=["
-                "('Models', '*.gguf *.hqm *.safetensors'), ('All files', '*.*')])")
+                "('Models', '*.gguf *.pumice *.safetensors'), ('All files', '*.*')])")
     script = (
         "import tkinter as tk\n"
         "from tkinter import filedialog\n"
@@ -416,7 +416,7 @@ def load_model(path, vals, rows, max_ctx, prefill_chunk, embed_q, lm_head_q, emb
         if kind == "safetensors":
             weight_dir = str(_resolve_dir(path) or path)
         quant_config = None
-        if kind != "hqm":
+        if kind != "pumice":
             if not vals and not rows:
                 rows = _layer_rows(info)
             layers = _collect_layers(vals, rows, int(info.get("layers", 0) or 0))
@@ -444,7 +444,7 @@ def load_model(path, vals, rows, max_ctx, prefill_chunk, embed_q, lm_head_q, emb
                 weight_dir,
                 max_ctx=int(max_ctx),
                 max_new_tokens=4096,
-                prune_vocab=bool(prune) and kind != "hqm",
+                prune_vocab=bool(prune) and kind != "pumice",
                 experts_vram=int(experts_vram) if int(info.get("experts", 0) or 0) > 0 else 0,
                 export=bool(do_export),
                 export_dir=str(out_dir) if do_export else None,
@@ -584,12 +584,12 @@ def build_ui():
                     experts_vram = gr.Number(label="Experts in VRAM", value=0, precision=0, visible=False)
                 with gr.Row():
                     prune = gr.Checkbox(label="Prune vocab", value=False)
-                    do_export = gr.Checkbox(label="Export HQM", value=True)
+                    do_export = gr.Checkbox(label="Export PUMICE", value=True)
                 with gr.Row():
                     export_dir = gr.Textbox(label="Export dir", value=str(DEFAULT_EXPORT_DIR), scale=4)
                     pick_export_btn = gr.Button("Choose folder", scale=1)
                 with gr.Row():
-                    load_btn = gr.Button("Load / Export HQM", variant="primary")
+                    load_btn = gr.Button("Load / Export PUMICE", variant="primary")
                     unload_btn = gr.Button("Unload")
                 load_status = gr.Textbox(label="Status", interactive=False)
 

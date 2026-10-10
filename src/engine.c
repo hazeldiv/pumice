@@ -7,7 +7,7 @@
 #include "generate.h"
 #include "weights.h"
 #include "prune.h"
-#include "hqm.h"
+#include "pumice.h"
 #include "gguf.h"
 #include "kvcache.h"
 #include "tokenizers_c.h"
@@ -211,42 +211,42 @@ static TokenizerHandle tokenizerFromGguf(const char* path) {
     return h;
 }
 
-static TokenizerHandle tokenizerFromHqm(const char* path) {
-    hqm h;
-    if (hqm_open(&h, path) != 0) return NULL;
+static TokenizerHandle tokenizerFromPumice(const char* path) {
+    pumice h;
+    if (pumice_open(&h, path) != 0) return NULL;
     TokenizerHandle handle = NULL;
-    const hqm_tensor* tj = hqm_tensor_find(&h, "tokenizer.json");
+    const pumice_tensor* tj = pumice_tensor_find(&h, "tokenizer.json");
     if (tj != NULL) {
         int64_t n = 0;
-        void* raw = hqm_tensor_read(&h, tj, &n);
+        void* raw = pumice_tensor_read(&h, tj, &n);
         if (raw != NULL) {
             handle = tokenizers_new_from_str((const char*)raw, (size_t)n);
             free(raw);
         }
     } else {
-        const hqm_tensor* tt = hqm_tensor_find(&h, "tokenizer.tokens");
+        const pumice_tensor* tt = pumice_tensor_find(&h, "tokenizer.tokens");
         if (tt != NULL) {
             int64_t n = 0;
-            void* raw = hqm_tensor_read(&h, tt, &n);
+            void* raw = pumice_tensor_read(&h, tt, &n);
             char** toks = NULL;
             int64_t nTok = 0;
             if (raw != NULL && parseStrArray(raw, n, &toks, &nTok)) {
                 char** merges = NULL;
                 int32_t* types = NULL;
                 int64_t nMerge = 0, nType = 0;
-                const hqm_tensor* mt = hqm_tensor_find(&h, "tokenizer.merges");
+                const pumice_tensor* mt = pumice_tensor_find(&h, "tokenizer.merges");
                 if (mt != NULL) {
                     int64_t mn = 0;
-                    void* mraw = hqm_tensor_read(&h, mt, &mn);
+                    void* mraw = pumice_tensor_read(&h, mt, &mn);
                     if (mraw != NULL) {
                         parseStrArray(mraw, mn, &merges, &nMerge);
                         free(mraw);
                     }
                 }
-                const hqm_tensor* yt = hqm_tensor_find(&h, "tokenizer.token_type");
+                const pumice_tensor* yt = pumice_tensor_find(&h, "tokenizer.token_type");
                 if (yt != NULL) {
                     int64_t yn = 0;
-                    void* yraw = hqm_tensor_read(&h, yt, &yn);
+                    void* yraw = pumice_tensor_read(&h, yt, &yn);
                     if (yraw != NULL) {
                         types = (int32_t*)yraw;
                         nType = yn / 4;
@@ -260,16 +260,23 @@ static TokenizerHandle tokenizerFromHqm(const char* path) {
             freeStrArray(toks, nTok);
         }
     }
-    hqm_close(&h);
+    pumice_close(&h);
     return handle;
 }
 
 static TokenizerHandle loadTokenizer(const char* weights, int pruned) {
-    if (hqm_path_is_file(weights)) return tokenizerFromHqm(weights);
-    if (gguf_path_is_file(weights)) return tokenizerFromGguf(weights);
+    if (pumice_path_is_file(weights)) return tokenizerFromPumice(weights);
+    char dir[512];
+    snprintf(dir, sizeof(dir), "%s", weights);
+    if (gguf_path_is_file(weights)) gguf_dir_of(weights, dir, sizeof(dir));
     char path[512];
-    if (pruned) snprintf(path, sizeof(path), "%s/vocab/tokenizer.json", weights);
-    else snprintf(path, sizeof(path), "%s/tokenizer.json", weights);
+    if (pruned) {
+        snprintf(path, sizeof(path), "%s/vocab/tokenizer.json", dir);
+    } else if (gguf_path_is_file(weights)) {
+        return tokenizerFromGguf(weights);
+    } else {
+        snprintf(path, sizeof(path), "%s/tokenizer.json", dir);
+    }
     char* buf = NULL;
     size_t n = 0;
     if (!readWhole(path, &buf, &n)) return NULL;
@@ -301,7 +308,7 @@ engine* engineOpen(const engine_options* opts, char* err, size_t errCap) {
         return NULL;
     }
 
-    hqm_set_export_dir(opts->exportDir);
+    pumice_set_export_dir(opts->exportDir);
     char cfgErr[256] = {0};
     if (loadModelConfig(&e->spec, opts->weights, opts->quantConfig, opts->maxCtx, opts->prune, cfgErr,
                         sizeof(cfgErr)) != 0) {
@@ -311,10 +318,10 @@ engine* engineOpen(const engine_options* opts, char* err, size_t errCap) {
     }
     const char* weights = e->spec.ggufPath[0] ? e->spec.ggufPath : opts->weights;
 
-    char hqmPath[512];
-    int hqmSource = hqm_resolve(&e->spec, weights, hqmPath, sizeof(hqmPath));
-    if (opts->prune && !hqmSource) pruneVocab(weights, &e->spec);
-    parseEos(&e->spec.dims, hqmSource ? hqmPath : weights, opts->prune);
+    char pumicePath[512];
+    int pumiceSource = pumice_resolve(&e->spec, weights, pumicePath, sizeof(pumicePath));
+    if (opts->prune && !pumiceSource) pruneVocab(weights, &e->spec);
+    parseEos(&e->spec.dims, pumiceSource ? pumicePath : weights, opts->prune);
 
     weightsSetExport(opts->exportModel ? 1 : 0);
     if (opts->expertsVram > 0) e->spec.expertsVram = opts->expertsVram;

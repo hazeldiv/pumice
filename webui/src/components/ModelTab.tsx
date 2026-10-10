@@ -41,7 +41,7 @@ interface Props {
 export function ModelTab(props: Props) {
   const { models, info, layers, form, status, loading, loaded } = props;
   const [quantOpen, setQuantOpen] = useState(false);
-  const locked = info?.kind === "hqm";
+  const locked = info?.kind === "pumice";
   const tied = Boolean(info?.tied);
   const isMoe = (info?.experts ?? 0) > 0;
 
@@ -141,14 +141,14 @@ export function ModelTab(props: Props) {
 
       <div className="row">
         <label className="check">
-          <input type="checkbox" checked={form.prune} disabled={info?.kind === "hqm"}
+          <input type="checkbox" checked={form.prune} disabled={info?.kind === "pumice"}
             onChange={(e) => props.onForm({ prune: e.target.checked })} />
           Prune vocab
         </label>
         <label className="check">
           <input type="checkbox" checked={form.exportModel}
             onChange={(e) => props.onForm({ exportModel: e.target.checked })} />
-          Export HQM
+          Export PUMICE
         </label>
         <input className="grow" type="text" placeholder="export dir" value={form.exportDir}
           onChange={(e) => props.onForm({ exportDir: e.target.value })} />
@@ -156,7 +156,7 @@ export function ModelTab(props: Props) {
 
       <div className="row">
         <button onClick={props.onLoad} disabled={loading || !form.path}>
-          {loading ? "Loading..." : "Load / Export HQM"}
+          {loading ? "Loading..." : "Load / Export PUMICE"}
         </button>
         {loaded && <button className="secondary" onClick={props.onUnload}>Unload</button>}
         {loaded && <span className="note ok">loaded</span>}

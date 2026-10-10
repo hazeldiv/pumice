@@ -7,7 +7,7 @@
 #include "weights.h"
 #include "safetensors.h"
 #include "gguf.h"
-#include "hqm.h"
+#include "pumice.h"
 
 static int64_t weightBytes = 0;
 static int verboseWeights = 0;
@@ -39,9 +39,9 @@ typedef struct {
 static cachedTensor tensorCache[TENSOR_CACHE_MAX];
 static int tensorCacheCount = 0;
 
-static hqm g_hqm;
-static int g_hqmOpen = 0;
-static hqm_writer* g_hqmWriter = NULL;
+static pumice g_pumice;
+static int g_pumiceOpen = 0;
+static pumice_writer* g_pumiceWriter = NULL;
 static int g_export = 1;
 
 void weightsSetExport(int enabled) {
@@ -173,20 +173,18 @@ static int tensorHave(const char* name, QuantType q, int rows, int cols) {
     (void)rows;
     (void)cols;
     if (cacheFind(name, q) != NULL) return 1;
-    return g_hqmOpen;
+    return g_pumiceOpen;
 }
 
-static cachedTensor* hqmReadQuant(const char* name, QuantType q, int rows, int cols, int experts) {
-    const hqm_tensor* t = hqm_tensor_find(&g_hqm, name);
-    if (t == NULL) fatal("hqm missing tensor");
-    int block = quant_is_q4(q) ? quant_block(q) : 256;
-    int blocks = (cols + block - 1) / block;
+static cachedTensor* pumiceReadQuant(const char* name, QuantType q, int rows, int cols, int experts) {
+    const pumice_tensor* t = pumice_tensor_find(&g_pumice, name);
+    if (t == NULL) fatal("pumice missing tensor");
     int64_t dataBytes = (q == QUANT_FP16 ? (int64_t)rows * cols * 2 :
                          q == QUANT_INT8 ? (int64_t)rows * cols :
                          (int64_t)rows * cols / 2) * experts;
-    int scaleCount = rows * blocks * experts;
-    uint8_t* data = (uint8_t*)hqm_tensor_read(&g_hqm, t, NULL);
-    if (data == NULL) fatal("hqm tensor read error");
+    int scaleCount = (int)(quant_scale_count(q, rows, cols) * experts);
+    uint8_t* data = (uint8_t*)pumice_tensor_read(&g_pumice, t, NULL);
+    if (data == NULL) fatal("pumice tensor read error");
     void* scale = NULL;
     void* zero = NULL;
     if (q != QUANT_FP16) {
@@ -194,50 +192,50 @@ static cachedTensor* hqmReadQuant(const char* name, QuantType q, int rows, int c
         char sub[96];
         int64_t got = 0;
         snprintf(sub, sizeof(sub), "%s.scale", name);
-        const hqm_tensor* ts = hqm_tensor_find(&g_hqm, sub);
-        if (ts == NULL) fatal("hqm missing scale");
-        scale = hqm_tensor_read(&g_hqm, ts, &got);
-        if (scale == NULL || got != scaleBytes) fatal("hqm scale size mismatch, re-export model");
+        const pumice_tensor* ts = pumice_tensor_find(&g_pumice, sub);
+        if (ts == NULL) fatal("pumice missing scale");
+        scale = pumice_tensor_read(&g_pumice, ts, &got);
+        if (scale == NULL || got != scaleBytes) fatal("pumice scale size mismatch, re-export model");
         snprintf(sub, sizeof(sub), "%s.zero", name);
-        const hqm_tensor* tz = hqm_tensor_find(&g_hqm, sub);
-        if (tz == NULL) fatal("hqm missing zero");
-        zero = hqm_tensor_read(&g_hqm, tz, &got);
-        if (zero == NULL || got != scaleBytes) fatal("hqm zero size mismatch, re-export model");
+        const pumice_tensor* tz = pumice_tensor_find(&g_pumice, sub);
+        if (tz == NULL) fatal("pumice missing zero");
+        zero = pumice_tensor_read(&g_pumice, tz, &got);
+        if (zero == NULL || got != scaleBytes) fatal("pumice zero size mismatch, re-export model");
     }
     return cacheStore(name, q, rows, cols, data, (int)dataBytes, scale, zero, scaleCount);
 }
 
-static void hqmExportTensor(const cachedTensor* ct) {
-    if (g_hqmWriter == NULL) return;
-    int type = ct->q == QUANT_FP16 ? HQM_T_FP16 : ct->q == QUANT_INT8 ? HQM_T_INT8 : HQM_T_INT4;
+static void pumiceExportTensor(const cachedTensor* ct) {
+    if (g_pumiceWriter == NULL) return;
+    int type = ct->q == QUANT_FP16 ? PUMICE_T_FP16 : ct->q == QUANT_INT8 ? PUMICE_T_INT8 : PUMICE_T_INT4;
     int64_t dims[2] = {ct->rows, ct->cols};
-    hqm_writer_tensor(g_hqmWriter, ct->name, type, ct->data, ct->dataBytes, dims, 2);
+    pumice_writer_tensor(g_pumiceWriter, ct->name, type, ct->data, ct->dataBytes, dims, 2);
     if (ct->q != QUANT_FP16) {
         char sub[96];
         int64_t sd[1] = {ct->scaleCount};
         int scaleBytes = quant_scale_bytes(ct->q);
-        int scaleType = scaleBytes == 2 ? HQM_T_FP16 : HQM_T_F32;
+        int scaleType = scaleBytes == 2 ? PUMICE_T_FP16 : PUMICE_T_F32;
         int64_t total = (int64_t)scaleBytes * ct->scaleCount;
         snprintf(sub, sizeof(sub), "%s.scale", ct->name);
-        hqm_writer_tensor(g_hqmWriter, sub, scaleType, ct->scale, total, sd, 1);
+        pumice_writer_tensor(g_pumiceWriter, sub, scaleType, ct->scale, total, sd, 1);
         snprintf(sub, sizeof(sub), "%s.zero", ct->name);
-        hqm_writer_tensor(g_hqmWriter, sub, scaleType, ct->zero, total, sd, 1);
+        pumice_writer_tensor(g_pumiceWriter, sub, scaleType, ct->zero, total, sd, 1);
     }
 }
 
-static void hqmExportPool(const cachedTensor* ct, int experts) {
-    if (g_hqmWriter == NULL) return;
+static void pumiceExportPool(const cachedTensor* ct, int experts) {
+    if (g_pumiceWriter == NULL) return;
     int64_t dims[3] = {experts, ct->rows, ct->cols};
-    hqm_writer_tensor(g_hqmWriter, ct->name, HQM_T_INT4, ct->data, ct->dataBytes, dims, 3);
+    pumice_writer_tensor(g_pumiceWriter, ct->name, PUMICE_T_INT4, ct->data, ct->dataBytes, dims, 3);
     char sub[96];
     int64_t sd[1] = {ct->scaleCount};
     int scaleBytes = quant_scale_bytes(ct->q);
-    int scaleType = scaleBytes == 2 ? HQM_T_FP16 : HQM_T_F32;
+    int scaleType = scaleBytes == 2 ? PUMICE_T_FP16 : PUMICE_T_F32;
     int64_t total = (int64_t)scaleBytes * ct->scaleCount;
     snprintf(sub, sizeof(sub), "%s.scale", ct->name);
-    hqm_writer_tensor(g_hqmWriter, sub, scaleType, ct->scale, total, sd, 1);
+    pumice_writer_tensor(g_pumiceWriter, sub, scaleType, ct->scale, total, sd, 1);
     snprintf(sub, sizeof(sub), "%s.zero", ct->name);
-    hqm_writer_tensor(g_hqmWriter, sub, scaleType, ct->zero, total, sd, 1);
+    pumice_writer_tensor(g_pumiceWriter, sub, scaleType, ct->zero, total, sd, 1);
 }
 
 static uint16_t* scaleToFp16(const float* src, int count) {
@@ -247,9 +245,7 @@ static uint16_t* scaleToFp16(const float* src, int count) {
 }
 
 static cachedTensor* tensorBuild(const char* name, QuantType q, int rows, int cols, float wscale, const float* mat) {
-    int block = quant_is_q4(q) ? quant_block(q) : 256;
-    int blocks = (cols + block - 1) / block;
-    int scaleCount = rows * blocks;
+    int scaleCount = (int)quant_scale_count(q, rows, cols);
     int64_t total = (int64_t)rows * cols;
     cachedTensor* ct;
 
@@ -282,7 +278,7 @@ static cachedTensor* tensorBuild(const char* name, QuantType q, int rows, int co
         }
         ct = cacheStore(name, q, rows, cols, tw, dataBytes, scale, zero, scaleCount);
     }
-    hqmExportTensor(ct);
+    pumiceExportTensor(ct);
     return ct;
 }
 
@@ -303,7 +299,7 @@ static void loadTensorInto(session s, tensor* t, const char* name, int layer, in
     t->cols = cols;
 
     cachedTensor* ct = cacheFind(name, q);
-    if (ct == NULL && g_hqmOpen) ct = hqmReadQuant(name, q, rows, cols, 1);
+    if (ct == NULL && g_pumiceOpen) ct = pumiceReadQuant(name, q, rows, cols, 1);
     if (ct == NULL) ct = tensorBuild(name, q, rows, cols, wscale, mat);
 
     t->data = createBufferNamed(s.dev.device, s.dev.physicalDevice, ct->data, ct->dataBytes, MEMORY_VRAM, name);
@@ -395,12 +391,12 @@ static void shardSourceClose(void) {
     g_shardState = 0;
 }
 
-static float* hqmReadVec(const char* name, int64_t* outLen) {
-    const hqm_tensor* t = hqm_tensor_find(&g_hqm, name);
-    if (t == NULL) fatal("hqm missing vector");
+static float* pumiceReadVec(const char* name, int64_t* outLen) {
+    const pumice_tensor* t = pumice_tensor_find(&g_pumice, name);
+    if (t == NULL) fatal("pumice missing vector");
     int64_t bytes = 0;
-    float* v = (float*)hqm_tensor_read(&g_hqm, t, &bytes);
-    if (v == NULL) fatal("hqm vector read error");
+    float* v = (float*)pumice_tensor_read(&g_pumice, t, &bytes);
+    if (v == NULL) fatal("pumice vector read error");
     *outLen = bytes / 4;
     return v;
 }
@@ -409,10 +405,10 @@ static buffer loadVecBuffer(session s, const char* hfName, int len, const char* 
     char cacheName[80];
     snprintf(cacheName, sizeof(cacheName), "vec_%s_%d", label, layer);
     float* v = NULL;
-    if (g_hqmOpen) {
+    if (g_pumiceOpen) {
         int64_t n = 0;
-        v = hqmReadVec(cacheName, &n);
-        if (n != len) fatal("hqm vector length mismatch");
+        v = pumiceReadVec(cacheName, &n);
+        if (n != len) fatal("pumice vector length mismatch");
     } else {
         const safetensors* sf = shardSource();
         const sa_tensor* t = require(sf, hfName);
@@ -426,9 +422,9 @@ static buffer loadVecBuffer(session s, const char* hfName, int len, const char* 
             for (int i = 0; i < len; i++) v[i] = logf(-v[i]);
         }
         if (g_gguf) permuteValueHeads(v, 1, nQk, group);
-        if (g_hqmWriter != NULL) {
+        if (g_pumiceWriter != NULL) {
             int64_t dims[1] = {len};
-            hqm_writer_tensor(g_hqmWriter, cacheName, HQM_T_F32, v, (int64_t)sizeof(float) * len, dims, 1);
+            pumice_writer_tensor(g_pumiceWriter, cacheName, PUMICE_T_F32, v, (int64_t)sizeof(float) * len, dims, 1);
         }
     }
     buffer b = createBufferNamed(s.dev.device, s.dev.physicalDevice, v, sizeof(float) * len, MEMORY_VRAM, label);
@@ -519,7 +515,7 @@ static float* buildQkvMatrix(const safetensors* sf, const char* qn, const char* 
 
 static void loadEmbedLike(session s, const char* const* candPaths, int candCount, const char* hfName, const char* name, int V, int K, buffer* out) {
     cachedTensor* ct = cacheFind(name, QUANT_FP16);
-    if (ct == NULL && g_hqmOpen) ct = hqmReadQuant(name, QUANT_FP16, K, V, 1);
+    if (ct == NULL && g_pumiceOpen) ct = pumiceReadQuant(name, QUANT_FP16, K, V, 1);
     if (ct == NULL) {
         const sa_tensor* t = NULL;
         safetensors sfCand;
@@ -567,7 +563,7 @@ static void loadEmbedLike(session s, const char* const* candPaths, int candCount
         transpose_block16((uint8_t*)eng, (uint8_t*)tw, K, V, QUANT_FP16);
         free(eng);
         ct = cacheStore(name, QUANT_FP16, K, V, (uint8_t*)tw, K * V * 2, NULL, NULL, 0);
-        hqmExportTensor(ct);
+        pumiceExportTensor(ct);
         if (opened) safetensors_close(&sfCand);
     }
     *out = createBufferNamed(s.dev.device, s.dev.physicalDevice, ct->data, ct->dataBytes, MEMORY_VRAM, name);
@@ -581,8 +577,8 @@ static buffer loadConv(session s, const char* name, int layer, const model_dims*
     snprintf(cacheName, sizeof(cacheName), "conv_%d", layer);
     float* v = NULL;
     int64_t n = 0;
-    if (g_hqmOpen) {
-        v = hqmReadVec(cacheName, &n);
+    if (g_pumiceOpen) {
+        v = pumiceReadVec(cacheName, &n);
     } else {
         const safetensors* sf = shardSource();
         const sa_tensor* t = require(sf, name);
@@ -593,9 +589,9 @@ static buffer loadConv(session s, const char* name, int layer, const model_dims*
             permuteValueHeads(v + (size_t)(2 * d->nQk) * (size_t)d->dim * (size_t)taps,
                               (int64_t)d->dim * taps, d->nQk, d->nV / d->nQk);
         }
-        if (g_hqmWriter != NULL) {
+        if (g_pumiceWriter != NULL) {
             int64_t dims[1] = {n};
-            hqm_writer_tensor(g_hqmWriter, cacheName, HQM_T_F32, v, n * 4, dims, 1);
+            pumice_writer_tensor(g_pumiceWriter, cacheName, PUMICE_T_F32, v, n * 4, dims, 1);
         }
     }
     buffer b = createBufferNamed(s.dev.device, s.dev.physicalDevice, v, sizeof(float) * n, MEMORY_VRAM, cacheName);
@@ -607,7 +603,7 @@ static buffer loadConv(session s, const char* name, int layer, const model_dims*
 static buffer loadRouterFp16(session s, const char* hfName, int K, int N, const char* cacheName, int layer) {
     int64_t bytes = (int64_t)K * N * 2;
     cachedTensor* ct = cacheFind(cacheName, QUANT_FP16);
-    if (ct == NULL && g_hqmOpen) ct = hqmReadQuant(cacheName, QUANT_FP16, K, N, 1);
+    if (ct == NULL && g_pumiceOpen) ct = pumiceReadQuant(cacheName, QUANT_FP16, K, N, 1);
     if (ct == NULL) {
         const safetensors* sf = shardSource();
         const sa_tensor* t = require(sf, hfName);
@@ -626,7 +622,7 @@ static buffer loadRouterFp16(session s, const char* hfName, int K, int N, const 
         transpose_block16((uint8_t*)eng, (uint8_t*)tw, K, N, QUANT_FP16);
         free(eng);
         ct = cacheStore(cacheName, QUANT_FP16, K, N, (uint8_t*)tw, (int)bytes, NULL, NULL, 0);
-        hqmExportTensor(ct);
+        pumiceExportTensor(ct);
     }
     buffer b = createBufferNamed(s.dev.device, s.dev.physicalDevice, ct->data, ct->dataBytes, MEMORY_VRAM, cacheName);
     countBuffer(cacheName, layer, b);
@@ -650,9 +646,8 @@ static void expertPoolSplit(session s, expert_pool* p, const expert_pool_build* 
     if (vramExperts < 1) vramExperts = 1;
     int vramCount = vramExperts + 1;
     int ramCount = experts - 1 - vramExperts;
-    int block = quant_is_q4(b->ct->q) ? quant_block(b->ct->q) : 256;
     int64_t dataStride = (int64_t)rows * cols / 2;
-    int64_t scaleStride = (int64_t)quant_scale_bytes(b->ct->q) * rows * ((cols + block - 1) / block);
+    int64_t scaleStride = (int64_t)quant_scale_bytes(b->ct->q) * quant_scale_count(b->ct->q, rows, cols);
 
     uint8_t* vramData;
     uint16_t* vramScale;
@@ -723,7 +718,7 @@ static void destroyExpertPool(session s, expert_pool* p) {
 static cachedTensor* expertPoolAcquire(const char* cacheName, QuantType q, int rows, int cols, int experts) {
     cachedTensor* ct = cacheFind(cacheName, q);
     if (ct != NULL) return ct;
-    if (g_hqmOpen) return hqmReadQuant(cacheName, q, rows, cols, experts);
+    if (g_pumiceOpen) return pumiceReadQuant(cacheName, q, rows, cols, experts);
     return NULL;
 }
 
@@ -739,9 +734,7 @@ static void readBf16Row(const safetensors* sf, const sa_tensor* t, int64_t row, 
 static void expertPoolBuildLayer(const safetensors* sf, const char* hfName, const char* hfUpName, int rows, int cols, int experts, QuantType q,
                                  const int* hfSrcRows, int hfSrcCount, const char* sharedName, const char* sharedUpName,
                                  const char* cacheName, expert_pool_build* out) {
-    int block = quant_block(q);
-    int blocks = (cols + block - 1) / block;
-    int scaleCount = rows * blocks;
+    int scaleCount = (int)quant_scale_count(q, rows, cols);
     int64_t dataBytes = (int64_t)rows * cols / 2;
     uint8_t* poolData = (uint8_t*)malloc((size_t)(dataBytes * experts));
     uint16_t* poolScale = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)scaleCount * experts);
@@ -806,7 +799,7 @@ static void expertPoolBuildLayer(const safetensors* sf, const char* hfName, cons
     }
 
     out->ct = cacheStore(cacheName, q, rows, cols, poolData, (int)(dataBytes * experts), poolScale, poolZero, scaleCount * experts);
-    hqmExportPool(out->ct, experts);
+    pumiceExportPool(out->ct, experts);
     snprintf(out->name, sizeof(out->name), "%s", cacheName);
     out->rows = rows;
     out->cols = cols;
@@ -869,18 +862,18 @@ static int readWholeFile(const char* path, uint8_t** out, int64_t* outLen) {
     return 1;
 }
 
-static void exportBytes(hqm_writer* w, const char* dir, const char* name) {
+static void exportBytes(pumice_writer* w, const char* dir, const char* name) {
     char path[512];
     snprintf(path, sizeof(path), "%s/%s", dir, name);
     uint8_t* buf = NULL;
     int64_t n = 0;
     if (!readWholeFile(path, &buf, &n)) return;
     int64_t dims[1] = {n};
-    hqm_writer_tensor(w, name, HQM_T_BYTES, buf, n, dims, 1);
+    pumice_writer_tensor(w, name, PUMICE_T_BYTES, buf, n, dims, 1);
     free(buf);
 }
 
-static void exportTokenizer(hqm_writer* w, const model_config* spec, const char* modelDir, const char* weightDir) {
+static void exportTokenizer(pumice_writer* w, const model_config* spec, const char* modelDir, const char* weightDir) {
     char dir[512];
     if (spec->pruned) snprintf(dir, sizeof(dir), "%s/vocab", modelDir);
     else snprintf(dir, sizeof(dir), "%s", modelDir);
@@ -904,13 +897,13 @@ static void exportTokenizer(hqm_writer* w, const model_config* spec, const char*
     int32_t* ttypes = NULL;
     int64_t nTok = 0, nMerge = 0, nType = 0;
     if (gguf_meta_str_array(&g, "tokenizer.ggml.tokens", &toks, &nTok)) {
-        hqm_writer_str_array(w, "tokenizer.tokens", (const char* const*)toks, nTok);
+        pumice_writer_str_array(w, "tokenizer.tokens", (const char* const*)toks, nTok);
     }
     if (gguf_meta_str_array(&g, "tokenizer.ggml.merges", &merges, &nMerge)) {
-        hqm_writer_str_array(w, "tokenizer.merges", (const char* const*)merges, nMerge);
+        pumice_writer_str_array(w, "tokenizer.merges", (const char* const*)merges, nMerge);
     }
     if (gguf_meta_i32_array(&g, "tokenizer.ggml.token_type", &ttypes, &nType)) {
-        hqm_writer_i32(w, "tokenizer.token_type", ttypes, nType);
+        pumice_writer_i32(w, "tokenizer.token_type", ttypes, nType);
     }
     gguf_str_array_free(toks, nTok);
     gguf_str_array_free(merges, nMerge);
@@ -933,24 +926,24 @@ model_weights createWeights(session s, const model_config* spec, const char* wei
     snprintf(modelDir, sizeof(modelDir), "%s", weightDir);
     if (gguf_path_is_file(weightDir)) gguf_dir_of(weightDir, modelDir, sizeof(modelDir));
 
-    char hqmPath[512];
-    g_hqmOpen = 0;
-    g_hqmWriter = NULL;
-    if (hqm_resolve(spec, weightDir, hqmPath, sizeof(hqmPath))) {
-        if (hqm_open(&g_hqm, hqmPath) != 0) fatal("cannot open hqm");
-        g_hqmOpen = 1;
-        fprintf(stderr, "weights: loading from %s\n", hqmPath);
+    char pumicePath[512];
+    g_pumiceOpen = 0;
+    g_pumiceWriter = NULL;
+    if (pumice_resolve(spec, weightDir, pumicePath, sizeof(pumicePath))) {
+        if (pumice_open(&g_pumice, pumicePath) != 0) fatal("cannot open pumice");
+        g_pumiceOpen = 1;
+        fprintf(stderr, "weights: loading from %s\n", pumicePath);
     } else if (g_export) {
-        hqm_model_path(spec, weightDir, hqmPath, sizeof(hqmPath));
-        g_hqmWriter = hqm_writer_open(hqmPath);
-        if (g_hqmWriter != NULL) {
-            hqm_write_config(g_hqmWriter, spec);
+        pumice_model_path(spec, weightDir, pumicePath, sizeof(pumicePath));
+        g_pumiceWriter = pumice_writer_open(pumicePath);
+        if (g_pumiceWriter != NULL) {
+            pumice_write_config(g_pumiceWriter, spec);
         } else {
-            fprintf(stderr, "weights: cannot export %s\n", hqmPath);
+            fprintf(stderr, "weights: cannot export %s\n", pumicePath);
         }
     }
 
-    if (!g_hqmOpen) {
+    if (!g_pumiceOpen) {
         char shardProbe[SA_MAX_FILES][512];
         int shardCount = findShards(weightDir, shardProbe, SA_MAX_FILES);
         if (!g_gguf && shardCount == 0) {
@@ -1236,14 +1229,14 @@ model_weights createWeights(session s, const model_config* spec, const char* wei
     shardSourceClose();
     cacheClear();
 
-    if (g_hqmWriter != NULL) {
-        exportTokenizer(g_hqmWriter, spec, modelDir, weightDir);
-        hqm_writer_finish(g_hqmWriter);
-        g_hqmWriter = NULL;
+    if (g_pumiceWriter != NULL) {
+        exportTokenizer(g_pumiceWriter, spec, modelDir, weightDir);
+        pumice_writer_finish(g_pumiceWriter);
+        g_pumiceWriter = NULL;
     }
-    if (g_hqmOpen) {
-        hqm_close(&g_hqm);
-        g_hqmOpen = 0;
+    if (g_pumiceOpen) {
+        pumice_close(&g_pumice);
+        g_pumiceOpen = 0;
     }
 
     weightFlush();

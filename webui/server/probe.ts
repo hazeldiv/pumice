@@ -258,7 +258,7 @@ export function resolveGgufTarget(target: string): GgufResolve {
   return { status: "ok", canonical: group.canonical, group };
 }
 
-export function modelKind(target: string): "safetensors" | "gguf" | "hqm" | "unknown" {
+export function modelKind(target: string): "safetensors" | "gguf" | "pumice" | "unknown" {
   let stat: fs.Stats;
   try {
     stat = fs.statSync(target);
@@ -271,7 +271,7 @@ export function modelKind(target: string): "safetensors" | "gguf" | "hqm" | "unk
   }
   const ext = path.extname(target).toLowerCase();
   if (ext === ".gguf") return "gguf";
-  if (ext === ".hqm") return "hqm";
+  if (ext === ".pumice") return "pumice";
   if (ext === ".safetensors") return "safetensors";
   return "unknown";
 }
@@ -469,19 +469,19 @@ export function readGgufInfo(target: string): ProbeInfo {
   return info;
 }
 
-interface HqmTensor {
+interface PumiceTensor {
   type: number;
   dims: number[];
   offset: number;
 }
 
-function readHqmMeta(target: string): {
+function readPumiceMeta(target: string): {
   kvs: Map<string, unknown>;
-  tensors: Map<string, HqmTensor>;
+  tensors: Map<string, PumiceTensor>;
   dataOffset: number;
 } {
   return withReader(target, (r) => {
-    if (r.read(3).toString("ascii") !== "HQM") throw new Error("not an hqm file");
+    if (r.read(3).toString("ascii") !== "PUM") throw new Error("not a pumice file");
     r.u8();
     r.u32();
     const nTensors = r.u64();
@@ -499,10 +499,10 @@ function readHqmMeta(target: string): {
       } else if (type === 10) {
         kvs.set(key, r.u64());
       } else {
-        throw new Error(`unknown hqm kv type ${type}`);
+        throw new Error(`unknown pumice kv type ${type}`);
       }
     }
-    const tensors = new Map<string, HqmTensor>();
+    const tensors = new Map<string, PumiceTensor>();
     for (let i = 0; i < nTensors; i++) {
       const name = r.str();
       const ndim = r.u32();
@@ -512,11 +512,11 @@ function readHqmMeta(target: string): {
       const offset = r.u64();
       tensors.set(name, { type, dims, offset });
     }
-    return { kvs, tensors, dataOffset: Number(kvs.get("hqm.data_offset") ?? 0) };
+    return { kvs, tensors, dataOffset: Number(kvs.get("pumice.data_offset") ?? 0) };
   });
 }
 
-function readHqmI32(target: string, dataOffset: number, tensor: HqmTensor | undefined): number[] {
+function readPumiceI32(target: string, dataOffset: number, tensor: PumiceTensor | undefined): number[] {
   if (!tensor) return [];
   const count = tensor.dims.reduce((a, b) => a * b, 1);
   const buf = Buffer.alloc(count * 4);
@@ -531,24 +531,24 @@ function readHqmI32(target: string, dataOffset: number, tensor: HqmTensor | unde
   return out;
 }
 
-export function readHqmInfo(target: string): ProbeInfo {
-  const { kvs, tensors, dataOffset } = readHqmMeta(target);
-  const info = emptyInfo("hqm", target, String(kvs.get("general.name") ?? path.basename(target, ".hqm")));
-  const types = readHqmI32(target, dataOffset, tensors.get("config.layer_type"));
-  const aq = readHqmI32(target, dataOffset, tensors.get("config.layer_attn_quant"));
-  const fq = readHqmI32(target, dataOffset, tensors.get("config.layer_ffn_quant"));
-  const maxCtx = Number(kvs.get("hqm.max_ctx") ?? DEFAULT_MAX_CTX) || DEFAULT_MAX_CTX;
-  info.layers = Number(kvs.get("hqm.layer_count") ?? 0) || 0;
+export function readPumiceInfo(target: string): ProbeInfo {
+  const { kvs, tensors, dataOffset } = readPumiceMeta(target);
+  const info = emptyInfo("pumice", target, String(kvs.get("general.name") ?? path.basename(target, ".pumice")));
+  const types = readPumiceI32(target, dataOffset, tensors.get("config.layer_type"));
+  const aq = readPumiceI32(target, dataOffset, tensors.get("config.layer_attn_quant"));
+  const fq = readPumiceI32(target, dataOffset, tensors.get("config.layer_ffn_quant"));
+  const maxCtx = Number(kvs.get("pumice.max_ctx") ?? DEFAULT_MAX_CTX) || DEFAULT_MAX_CTX;
+  info.layers = Number(kvs.get("pumice.layer_count") ?? 0) || 0;
   info.layerTypes = types.map((v) => TYPE_BY_VALUE[v] ?? "");
   info.attnQuants = aq.map((v) => QUANT_BY_VALUE[v] ?? "fp16");
   info.ffnQuants = fq.map((v) => QUANT_BY_VALUE[v] ?? "fp16");
-  info.embed = QUANT_BY_VALUE[Number(kvs.get("hqm.embed_quant") ?? 16)] ?? "fp16";
-  info.lmHead = QUANT_BY_VALUE[Number(kvs.get("hqm.lm_head_quant") ?? 16)] ?? "fp16";
+  info.embed = QUANT_BY_VALUE[Number(kvs.get("pumice.embed_quant") ?? 16)] ?? "fp16";
+  info.lmHead = QUANT_BY_VALUE[Number(kvs.get("pumice.lm_head_quant") ?? 16)] ?? "fp16";
   info.maxCtx = maxCtx;
   info.maxPos = maxCtx;
-  info.prefillChunk = Number(kvs.get("hqm.prefill_chunk") ?? DEFAULT_PREFILL) || DEFAULT_PREFILL;
-  info.experts = Number(kvs.get("hqm.experts") ?? 0) || 0;
-  info.tied = Number(kvs.get("hqm.tied") ?? 0) !== 0;
+  info.prefillChunk = Number(kvs.get("pumice.prefill_chunk") ?? DEFAULT_PREFILL) || DEFAULT_PREFILL;
+  info.experts = Number(kvs.get("pumice.experts") ?? 0) || 0;
+  info.tied = Number(kvs.get("pumice.tied") ?? 0) !== 0;
   info.ok = true;
   return info;
 }
@@ -567,7 +567,7 @@ export function probeModel(target: string): ProbeInfo {
   try {
     if (kind === "safetensors") return validateSafetensors(resolveModelDir(target));
     if (kind === "gguf") return readGgufInfo(target);
-    return readHqmInfo(target);
+    return readPumiceInfo(target);
   } catch (e) {
     const info = emptyInfo(kind, target, path.basename(target));
     info.errors.push(String(e));
@@ -595,8 +595,8 @@ export function scanModels(modelRoot: string): { path: string; label: string; ki
       }
     } else {
       const ext = path.extname(entry.name).toLowerCase();
-      if (ext === ".hqm") {
-        results.push({ path: full, label: entry.name, kind: "hqm" });
+      if (ext === ".pumice") {
+        results.push({ path: full, label: entry.name, kind: "pumice" });
       } else if (ext === ".gguf") {
         const key = shardMatch(entry.name)?.prefix ?? entry.name;
         if (!loose.has(key)) loose.set(key, []);

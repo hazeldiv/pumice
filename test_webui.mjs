@@ -104,7 +104,7 @@ async function main() {
   check("open folder", openFolder.data?.kind === "folder" && openFolder.data?.models?.length > 0,
     `kind=${openFolder.data?.kind} models=${openFolder.data?.models?.length}`);
 
-  const openModel = await post("/api/open", { path: path.join(root, "model", "Qwen3.5-2B-1.6gb.hqm") });
+  const openModel = await post("/api/open", { path: path.join(root, "model", "Qwen3.5-2B-1.6gb.pumice") });
   check("open model path", openModel.data?.kind === "model" && openModel.data?.info?.ok === true,
     `kind=${openModel.data?.kind}`);
 
@@ -112,9 +112,9 @@ async function main() {
   check("open missing path rejected", openMissing.status === 400, `status=${openMissing.status}`);
 
   const st35Dir = "J:\\model\\Qwen3.6-35B-A3B";
-  const stDir = fs.existsSync(st35Dir) ? st35Dir : "model/Qwen3.5-2B";
+  const stDir = fs.existsSync(st35Dir) ? st35Dir : "model/Qwen3.5-2B-BF16.gguf";
   for (const [name, target, kind] of [
-    ["probe hqm", "model/Qwen3.5-2B-1.6gb.hqm", "hqm"],
+    ["probe pumice", "model/Qwen3.5-2B-1.6gb.pumice", "pumice"],
     ["probe safetensors", stDir, "safetensors"],
   ]) {
     const { data } = await post("/api/probe", { path: target });
@@ -156,11 +156,11 @@ async function main() {
   }
 
   const load = await post("/api/load", {
-    path: "model/Qwen3.5-2B-1.6gb.hqm",
+    path: "model/Qwen3.5-2B-1.6gb.pumice",
     maxCtx: 8192,
     exportModel: false,
   });
-  check("load hqm", load.data?.ok === true,
+  check("load pumice", load.data?.ok === true,
     `engine=${JSON.stringify(load.data?.engine)}`);
 
   const status = await fetch(`${base}/api/status`).then((r) => r.json());
@@ -189,11 +189,11 @@ async function main() {
   const unload = await post("/api/unload", {});
   check("unload", unload.data?.ok === true);
 
-  const stProbe = await post("/api/probe", { path: "model/Qwen3.5-2B" });
-  check("probe 2B safetensors", stProbe.data?.ok === true, `layers=${stProbe.data?.layers}`);
+  const stProbe = await post("/api/probe", { path: "model/Qwen3.5-2B-BF16.gguf" });
+  check("probe 2B gguf", stProbe.data?.ok === true, `layers=${stProbe.data?.layers}`);
 
   const oom = await post("/api/load", {
-    path: "model/Qwen3.5-2B",
+    path: "model/Qwen3.5-2B-BF16.gguf",
     maxCtx: 32768,
     prefillChunk: 262144,
     prune: true,
@@ -209,7 +209,7 @@ async function main() {
   check("server alive after oom", aliveAfterOom === true);
 
   const stLoad = await post("/api/load", {
-    path: "model/Qwen3.5-2B",
+    path: "model/Qwen3.5-2B-BF16.gguf",
     maxCtx: 8192,
     prune: true,
     exportModel: false,
@@ -234,7 +234,7 @@ async function main() {
     presencePenalty: 0,
     seed: 1,
   });
-  check("chat on safetensors model", stChat.done !== null && stChat.text.length > 0,
+  check("chat on gguf model", stChat.done !== null && stChat.text.length > 0,
     `reply=${JSON.stringify(stChat.text)}`);
 
   const stUnload = await post("/api/unload", {});

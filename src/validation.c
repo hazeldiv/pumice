@@ -193,11 +193,11 @@ static void gemv_ref_int8(const float* x, const QuantizedData* q, float* o, int 
 static void gemv_ref_int4(const float* x, const QuantizedData* q, float* o, int n, int k) {
     for (int j = 0; j < n; j++) {
         float acc = 0.0f;
-        int bj = j / q->group_size;
         for (int i = 0; i < k; i++) {
             uint8_t b = q->data[i * (n / 2) + j / 2];
             int nib = (j & 1) ? (b & 0x0F) : (b >> 4);
-            float dq = (float)nib * q->scale[bj * k + i] - q->z[bj * k + i];
+            int si = (i / q->group_size) * n + j;
+            float dq = (float)nib * q->scale[si] - q->z[si];
             acc += x[i] * dq;
         }
         o[j] = acc;
@@ -230,11 +230,11 @@ static void gemm_ref_int4(const float* x, const QuantizedData* q, float* o, int 
     for (int i = 0; i < m; i++)
         for (int j = 0; j < n; j++) {
             float acc = 0.0f;
-            int bj = j / q->group_size;
             for (int t = 0; t < k; t++) {
                 uint8_t b = q->data[t * (n / 2) + j / 2];
                 int nib = (j & 1) ? (b & 0x0F) : (b >> 4);
-                acc += x[i * k + t] * ((float)nib * q->scale[bj * k + t] - q->z[bj * k + t]);
+                int si = (t / q->group_size) * n + j;
+                acc += x[i * k + t] * ((float)nib * q->scale[si] - q->z[si]);
             }
             o[i * n + j] = acc;
         }
@@ -294,14 +294,14 @@ static void swiglu_ref_int4(const float* x, const float* g, const QuantizedData*
     for (int j = 0; j < n; j++) {
         float gate = 0.0f;
         float up = 0.0f;
-        int bj = j / qg->group_size;
         for (int i = 0; i < k; i++) {
             uint8_t bg = qg->data[i * (n / 2) + j / 2];
             uint8_t bu = qu->data[i * (n / 2) + j / 2];
             int ng = (j & 1) ? (bg & 0x0F) : (bg >> 4);
             int nu = (j & 1) ? (bu & 0x0F) : (bu >> 4);
-            float dg = (float)ng * qg->scale[bj * k + i] - qg->z[bj * k + i];
-            float du = (float)nu * qu->scale[bj * k + i] - qu->z[bj * k + i];
+            int si = (i / qg->group_size) * n + j;
+            float dg = (float)ng * qg->scale[si] - qg->z[si];
+            float du = (float)nu * qu->scale[si] - qu->z[si];
             gate += xn[i] * dg;
             up += xn[i] * du;
         }
@@ -5522,8 +5522,8 @@ void validateGateSigmoid(session s, int count, float* g, float* o) {
 static float moe_dq_int4(const QuantizedData* q, int k, int j) {
     uint8_t b = q->data[k * (q->N / 2) + j / 2];
     int nib = (j & 1) ? (b & 0x0F) : (b >> 4);
-    int bj = j / q->group_size;
-    return (float)nib * q->scale[bj * q->M + k] - q->z[bj * q->M + k];
+    int si = (k / q->group_size) * q->N + j;
+    return (float)nib * q->scale[si] - q->z[si];
 }
 
 static void moe_dequant_int4(const QuantizedData* q, float* out) {
@@ -6108,7 +6108,6 @@ void validateMoeLayerINT4(session s, int M) {
 
 void validation(void) {
     session s = createSession();
-
     int M = 1;
     int N = 12288;
     int K = 4096;

@@ -26,7 +26,7 @@ export function buildLoadOptions(target: string, info: ProbeInfo, body: any): Lo
         ffn: toQuant(info.ffnQuants[i] ?? "fp16"),
       }));
 
-  const quant: QuantConfig | null = info.kind === "hqm" ? null : {
+  const quant: QuantConfig | null = info.kind === "pumice" ? null : {
     name: info.name,
     maxCtx,
     prefillChunk,
@@ -39,12 +39,12 @@ export function buildLoadOptions(target: string, info: ProbeInfo, body: any): Lo
   const autoPrune = process.env.PUMICE_AUTOLOAD_PRUNE;
   const prune = body?.prune !== undefined
     ? Boolean(body.prune)
-    : (autoPrune !== undefined ? autoPrune !== "0" : info.kind !== "hqm");
+    : (autoPrune !== undefined ? autoPrune !== "0" : info.kind !== "pumice");
 
   return {
     path: target,
     quant,
-    prune: prune && info.kind !== "hqm",
+    prune: prune && info.kind !== "pumice",
     exportModel: Boolean(body?.exportModel),
     exportDir: resolveInput(String(body?.exportDir ?? exportRoot)),
     maxCtx,

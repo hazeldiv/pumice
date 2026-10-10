@@ -4,18 +4,18 @@
 #include <stdint.h>
 #include <math.h>
 #include <windows.h>
-#include "hqm.h"
+#include "pumice.h"
 #include "gguf.h"
 
 enum {
-    HQM_V_U32 = 4,
-    HQM_V_BOOL = 7,
-    HQM_V_STR = 8,
-    HQM_V_U64 = 10,
-    HQM_V_F64 = 12
+    PUMICE_V_U32 = 4,
+    PUMICE_V_BOOL = 7,
+    PUMICE_V_STR = 8,
+    PUMICE_V_U64 = 10,
+    PUMICE_V_F64 = 12
 };
 
-struct hqm_writer {
+struct pumice_writer {
     FILE* f;
     char path[512];
     char tmp[520];
@@ -28,37 +28,37 @@ struct hqm_writer {
     uint64_t tensorCount;
 };
 
-static int hqm_rd(FILE* f, void* buf, size_t n) {
+static int pumice_rd(FILE* f, void* buf, size_t n) {
     return fread(buf, 1, n, f) == n;
 }
 
-static int hqm_rd_u32(FILE* f, uint32_t* v) {
-    return hqm_rd(f, v, 4);
+static int pumice_rd_u32(FILE* f, uint32_t* v) {
+    return pumice_rd(f, v, 4);
 }
 
-static int hqm_rd_u64(FILE* f, uint64_t* v) {
-    return hqm_rd(f, v, 8);
+static int pumice_rd_u64(FILE* f, uint64_t* v) {
+    return pumice_rd(f, v, 8);
 }
 
-static int hqm_rd_str(FILE* f, char* out, int cap) {
+static int pumice_rd_str(FILE* f, char* out, int cap) {
     uint64_t n;
-    if (!hqm_rd_u64(f, &n)) return 0;
+    if (!pumice_rd_u64(f, &n)) return 0;
     if (n >= (uint64_t)cap) return 0;
-    if (n > 0 && !hqm_rd(f, out, (size_t)n)) return 0;
+    if (n > 0 && !pumice_rd(f, out, (size_t)n)) return 0;
     out[n] = '\0';
     return 1;
 }
 
-int hqm_path_is_file(const char* path) {
+int pumice_path_is_file(const char* path) {
     FILE* f = fopen(path, "rb");
     if (f == NULL) return 0;
     char magic[3];
-    int ok = (fread(magic, 1, 3, f) == 3 && memcmp(magic, HQM_MAGIC, 3) == 0);
+    int ok = (fread(magic, 1, 3, f) == 3 && memcmp(magic, PUMICE_MAGIC, 3) == 0);
     fclose(f);
     return ok;
 }
 
-void hqm_dir_of(const char* path, char* out, size_t cap) {
+void pumice_dir_of(const char* path, char* out, size_t cap) {
     snprintf(out, cap, "%s", path);
     char* slash = strrchr(out, '/');
     char* bslash = strrchr(out, '\\');
@@ -68,25 +68,25 @@ void hqm_dir_of(const char* path, char* out, size_t cap) {
 
 static char g_exportDir[512] = "";
 
-void hqm_set_export_dir(const char* dir) {
+void pumice_set_export_dir(const char* dir) {
     snprintf(g_exportDir, sizeof(g_exportDir), "%s", dir != NULL ? dir : "");
 }
 
-static int64_t hqm_type_bytes(int type, const int64_t* dims, int ndim) {
+static int64_t pumice_type_bytes(int type, const int64_t* dims, int ndim) {
     int64_t elems = 1;
     for (int i = 0; i < ndim; i++) elems *= dims[i];
     switch (type) {
-        case HQM_T_F32: return elems * 4;
-        case HQM_T_FP16: return elems * 2;
-        case HQM_T_INT8: return elems;
-        case HQM_T_INT4: return elems / 2;
-        case HQM_T_BYTES: return elems;
-        case HQM_T_I32: return elems * 4;
+        case PUMICE_T_F32: return elems * 4;
+        case PUMICE_T_FP16: return elems * 2;
+        case PUMICE_T_INT8: return elems;
+        case PUMICE_T_INT4: return elems / 2;
+        case PUMICE_T_BYTES: return elems;
+        case PUMICE_T_I32: return elems * 4;
         default: return -1;
     }
 }
 
-int hqm_open(hqm* h, const char* path) {
+int pumice_open(pumice* h, const char* path) {
     memset(h, 0, sizeof(*h));
     snprintf(h->path, sizeof(h->path), "%s", path);
     h->f = fopen(path, "rb");
@@ -95,87 +95,87 @@ int hqm_open(hqm* h, const char* path) {
     char magic[4];
     uint32_t version;
     uint64_t tensorCount, kvCount;
-    if (!hqm_rd(h->f, magic, 4) || memcmp(magic, HQM_MAGIC, 3) != 0 ||
-        !hqm_rd_u32(h->f, &version) || version != HQM_VERSION ||
-        !hqm_rd_u64(h->f, &tensorCount) || !hqm_rd_u64(h->f, &kvCount) ||
+    if (!pumice_rd(h->f, magic, 4) || memcmp(magic, PUMICE_MAGIC, 3) != 0 ||
+        !pumice_rd_u32(h->f, &version) || version != PUMICE_VERSION ||
+        !pumice_rd_u64(h->f, &tensorCount) || !pumice_rd_u64(h->f, &kvCount) ||
         tensorCount > (1u << 24) || kvCount > (1u << 20)) {
-        hqm_close(h);
+        pumice_close(h);
         return -1;
     }
 
-    h->kvs = (hqm_kv*)calloc((size_t)kvCount, sizeof(hqm_kv));
-    h->tensors = (hqm_tensor*)calloc((size_t)tensorCount, sizeof(hqm_tensor));
+    h->kvs = (pumice_kv*)calloc((size_t)kvCount, sizeof(pumice_kv));
+    h->tensors = (pumice_tensor*)calloc((size_t)tensorCount, sizeof(pumice_tensor));
     if (h->kvs == NULL || h->tensors == NULL) {
-        hqm_close(h);
+        pumice_close(h);
         return -1;
     }
     h->kvCount = (int)kvCount;
     h->tensorCount = (int)tensorCount;
 
     for (uint64_t i = 0; i < kvCount; i++) {
-        hqm_kv* kv = &h->kvs[i];
+        pumice_kv* kv = &h->kvs[i];
         uint32_t type;
-        if (!hqm_rd_str(h->f, kv->key, (int)sizeof(kv->key)) || !hqm_rd_u32(h->f, &type)) {
-            hqm_close(h);
+        if (!pumice_rd_str(h->f, kv->key, (int)sizeof(kv->key)) || !pumice_rd_u32(h->f, &type)) {
+            pumice_close(h);
             return -1;
         }
         kv->type = (int)type;
-        if (type == HQM_V_U32 || type == HQM_V_BOOL) {
+        if (type == PUMICE_V_U32 || type == PUMICE_V_BOOL) {
             uint32_t v;
-            if (!hqm_rd_u32(h->f, &v)) { hqm_close(h); return -1; }
+            if (!pumice_rd_u32(h->f, &v)) { pumice_close(h); return -1; }
             kv->ival = v;
-        } else if (type == HQM_V_U64) {
+        } else if (type == PUMICE_V_U64) {
             uint64_t v;
-            if (!hqm_rd_u64(h->f, &v)) { hqm_close(h); return -1; }
+            if (!pumice_rd_u64(h->f, &v)) { pumice_close(h); return -1; }
             kv->ival = (int64_t)v;
-        } else if (type == HQM_V_F64) {
-            if (!hqm_rd(h->f, &kv->fval, 8)) { hqm_close(h); return -1; }
+        } else if (type == PUMICE_V_F64) {
+            if (!pumice_rd(h->f, &kv->fval, 8)) { pumice_close(h); return -1; }
             kv->ival = (int64_t)kv->fval;
-        } else if (type == HQM_V_STR) {
+        } else if (type == PUMICE_V_STR) {
             uint64_t n;
-            if (!hqm_rd_u64(h->f, &n) || n > (1u << 24)) { hqm_close(h); return -1; }
+            if (!pumice_rd_u64(h->f, &n) || n > (1u << 24)) { pumice_close(h); return -1; }
             kv->str = (char*)malloc((size_t)n + 1);
-            if (kv->str == NULL) { hqm_close(h); return -1; }
-            if (n > 0 && !hqm_rd(h->f, kv->str, (size_t)n)) { hqm_close(h); return -1; }
+            if (kv->str == NULL) { pumice_close(h); return -1; }
+            if (n > 0 && !pumice_rd(h->f, kv->str, (size_t)n)) { pumice_close(h); return -1; }
             kv->str[n] = '\0';
         } else {
-            hqm_close(h);
+            pumice_close(h);
             return -1;
         }
     }
 
     for (int i = 0; i < (int)tensorCount; i++) {
-        hqm_tensor* t = &h->tensors[i];
+        pumice_tensor* t = &h->tensors[i];
         uint32_t ndim, type;
         uint64_t offset;
-        if (!hqm_rd_str(h->f, t->name, (int)sizeof(t->name)) || !hqm_rd_u32(h->f, &ndim) ||
-            ndim > HQM_MAX_DIMS) {
-            hqm_close(h);
+        if (!pumice_rd_str(h->f, t->name, (int)sizeof(t->name)) || !pumice_rd_u32(h->f, &ndim) ||
+            ndim > PUMICE_MAX_DIMS) {
+            pumice_close(h);
             return -1;
         }
         t->ndim = (int)ndim;
         for (uint32_t j = 0; j < ndim; j++) {
             uint64_t d;
-            if (!hqm_rd_u64(h->f, &d)) { hqm_close(h); return -1; }
+            if (!pumice_rd_u64(h->f, &d)) { pumice_close(h); return -1; }
             t->dims[j] = (int64_t)d;
         }
-        if (!hqm_rd_u32(h->f, &type) || !hqm_rd_u64(h->f, &offset)) {
-            hqm_close(h);
+        if (!pumice_rd_u32(h->f, &type) || !pumice_rd_u64(h->f, &offset)) {
+            pumice_close(h);
             return -1;
         }
         t->type = (int)type;
         t->offset = (int64_t)offset;
     }
 
-    h->dataOffset = hqm_meta_int(h, "hqm.data_offset", -1);
+    h->dataOffset = pumice_meta_int(h, "pumice.data_offset", -1);
     if (h->dataOffset < 0) {
-        hqm_close(h);
+        pumice_close(h);
         return -1;
     }
     return 0;
 }
 
-void hqm_close(hqm* h) {
+void pumice_close(pumice* h) {
     if (h->f != NULL) fclose(h->f);
     for (int i = 0; i < h->kvCount; i++) free(h->kvs[i].str);
     free(h->kvs);
@@ -183,38 +183,38 @@ void hqm_close(hqm* h) {
     memset(h, 0, sizeof(*h));
 }
 
-int64_t hqm_meta_int(const hqm* h, const char* key, int64_t def) {
+int64_t pumice_meta_int(const pumice* h, const char* key, int64_t def) {
     for (int i = 0; i < h->kvCount; i++) {
         if (strcmp(h->kvs[i].key, key) == 0) return h->kvs[i].ival;
     }
     return def;
 }
 
-double hqm_meta_num(const hqm* h, const char* key, double def) {
+double pumice_meta_num(const pumice* h, const char* key, double def) {
     for (int i = 0; i < h->kvCount; i++) {
         if (strcmp(h->kvs[i].key, key) == 0) {
-            return h->kvs[i].type == HQM_V_F64 ? h->kvs[i].fval : (double)h->kvs[i].ival;
+            return h->kvs[i].type == PUMICE_V_F64 ? h->kvs[i].fval : (double)h->kvs[i].ival;
         }
     }
     return def;
 }
 
-const char* hqm_meta_str(const hqm* h, const char* key, const char* def) {
+const char* pumice_meta_str(const pumice* h, const char* key, const char* def) {
     for (int i = 0; i < h->kvCount; i++) {
-        if (strcmp(h->kvs[i].key, key) == 0 && h->kvs[i].type == HQM_V_STR) return h->kvs[i].str;
+        if (strcmp(h->kvs[i].key, key) == 0 && h->kvs[i].type == PUMICE_V_STR) return h->kvs[i].str;
     }
     return def;
 }
 
-const hqm_tensor* hqm_tensor_find(const hqm* h, const char* name) {
+const pumice_tensor* pumice_tensor_find(const pumice* h, const char* name) {
     for (int i = 0; i < h->tensorCount; i++) {
         if (strcmp(h->tensors[i].name, name) == 0) return &h->tensors[i];
     }
     return NULL;
 }
 
-void* hqm_tensor_read(const hqm* h, const hqm_tensor* t, int64_t* outBytes) {
-    int64_t bytes = hqm_type_bytes(t->type, t->dims, t->ndim);
+void* pumice_tensor_read(const pumice* h, const pumice_tensor* t, int64_t* outBytes) {
+    int64_t bytes = pumice_type_bytes(t->type, t->dims, t->ndim);
     if (bytes <= 0) return NULL;
     void* buf = malloc((size_t)bytes);
     if (buf == NULL) return NULL;
@@ -229,14 +229,13 @@ void* hqm_tensor_read(const hqm* h, const hqm_tensor* t, int64_t* outBytes) {
 
 static int64_t quant_bytes(QuantType q, int rows, int cols) {
     if (q == QUANT_FP16) return (int64_t)rows * cols * 2;
-    int block = quant_is_q4(q) ? quant_block(q) : 256;
-    int64_t blocks = (cols + block - 1) / block;
-    int64_t scaleBytes = (int64_t)quant_scale_bytes(q) * rows * blocks;
+    int64_t scaleCount = quant_scale_count(q, rows, cols);
+    int64_t scaleBytes = (int64_t)quant_scale_bytes(q) * scaleCount;
     if (q == QUANT_INT8) return (int64_t)rows * cols + 2 * scaleBytes;
     return (int64_t)rows * cols / 2 + 2 * scaleBytes;
 }
 
-static int64_t hqm_vram_bytes(const model_config* spec) {
+static int64_t pumice_vram_bytes(const model_config* spec) {
     const model_dims* d = &spec->dims;
     int64_t total = 0;
     total += (int64_t)(d->rotaryDim / 2) * 4;
@@ -275,7 +274,7 @@ static int64_t hqm_vram_bytes(const model_config* spec) {
     return total;
 }
 
-uint64_t hqm_fingerprint(const model_config* spec) {
+uint64_t pumice_fingerprint(const model_config* spec) {
     const model_dims* d = &spec->dims;
     uint64_t h = 1469598103934665603ull;
     uint64_t vals[24];
@@ -322,39 +321,39 @@ uint64_t hqm_fingerprint(const model_config* spec) {
     return h;
 }
 
-void hqm_model_path(const model_config* spec, const char* weightDir, char* out, size_t cap) {
+void pumice_model_path(const model_config* spec, const char* weightDir, char* out, size_t cap) {
     char dir[512];
     if (g_exportDir[0] != '\0') {
         snprintf(dir, sizeof(dir), "%s", g_exportDir);
     } else {
         snprintf(dir, sizeof(dir), "%s", weightDir);
-        if (gguf_path_is_file(weightDir) || hqm_path_is_file(weightDir)) {
-            hqm_dir_of(weightDir, dir, sizeof(dir));
+        if (gguf_path_is_file(weightDir) || pumice_path_is_file(weightDir)) {
+            pumice_dir_of(weightDir, dir, sizeof(dir));
         }
     }
-    double gb = (double)hqm_vram_bytes(spec) / (1024.0 * 1024.0 * 1024.0);
-    snprintf(out, cap, "%s/%s%s-%.1fgb.hqm", dir, spec->name, spec->pruned ? "-pruned" : "", gb);
+    double gb = (double)pumice_vram_bytes(spec) / (1024.0 * 1024.0 * 1024.0);
+    snprintf(out, cap, "%s/%s%s-%.1fgb.pumice", dir, spec->name, spec->pruned ? "-pruned" : "", gb);
 }
 
-int hqm_file_matches(const char* path, const model_config* spec) {
-    if (!hqm_path_is_file(path)) return 0;
-    hqm h;
-    if (hqm_open(&h, path) != 0) return 0;
-    int ok = ((uint64_t)hqm_meta_int(&h, "hqm.fingerprint", 0) == hqm_fingerprint(spec));
-    hqm_close(&h);
+int pumice_file_matches(const char* path, const model_config* spec) {
+    if (!pumice_path_is_file(path)) return 0;
+    pumice h;
+    if (pumice_open(&h, path) != 0) return 0;
+    int ok = ((uint64_t)pumice_meta_int(&h, "pumice.fingerprint", 0) == pumice_fingerprint(spec));
+    pumice_close(&h);
     return ok;
 }
 
-int hqm_resolve(const model_config* spec, const char* weightDir, char* out, size_t cap) {
-    if (hqm_path_is_file(weightDir)) {
+int pumice_resolve(const model_config* spec, const char* weightDir, char* out, size_t cap) {
+    if (pumice_path_is_file(weightDir)) {
         snprintf(out, cap, "%s", weightDir);
         return 1;
     }
-    hqm_model_path(spec, weightDir, out, cap);
-    return hqm_file_matches(out, spec);
+    pumice_model_path(spec, weightDir, out, cap);
+    return pumice_file_matches(out, spec);
 }
 
-static void hdr_ensure(hqm_writer* w, int64_t extra) {
+static void hdr_ensure(pumice_writer* w, int64_t extra) {
     if (w->hdrLen + extra <= w->hdrCap) return;
     int64_t cap = w->hdrCap == 0 ? 4096 : w->hdrCap;
     while (cap < w->hdrLen + extra) cap *= 2;
@@ -362,70 +361,70 @@ static void hdr_ensure(hqm_writer* w, int64_t extra) {
     w->hdrCap = cap;
 }
 
-static void hdr_bytes(hqm_writer* w, const void* p, int64_t n) {
+static void hdr_bytes(pumice_writer* w, const void* p, int64_t n) {
     hdr_ensure(w, n);
     memcpy(w->hdr + w->hdrLen, p, (size_t)n);
     w->hdrLen += n;
 }
 
-static void hdr_u32(hqm_writer* w, uint32_t v) {
+static void hdr_u32(pumice_writer* w, uint32_t v) {
     hdr_bytes(w, &v, 4);
 }
 
-static void hdr_u64(hqm_writer* w, uint64_t v) {
+static void hdr_u64(pumice_writer* w, uint64_t v) {
     hdr_bytes(w, &v, 8);
 }
 
-static void hdr_f64(hqm_writer* w, double v) {
+static void hdr_f64(pumice_writer* w, double v) {
     hdr_bytes(w, &v, 8);
 }
 
-static void hdr_str(hqm_writer* w, const char* s) {
+static void hdr_str(pumice_writer* w, const char* s) {
     uint64_t n = strlen(s);
     hdr_u64(w, n);
     hdr_bytes(w, s, (int64_t)n);
 }
 
-static void kv_begin(hqm_writer* w, const char* key, int type) {
+static void kv_begin(pumice_writer* w, const char* key, int type) {
     hdr_str(w, key);
     hdr_u32(w, (uint32_t)type);
     w->kvCount++;
 }
 
-void hqm_writer_u32(hqm_writer* w, const char* key, uint32_t v) {
-    kv_begin(w, key, HQM_V_U32);
+void pumice_writer_u32(pumice_writer* w, const char* key, uint32_t v) {
+    kv_begin(w, key, PUMICE_V_U32);
     hdr_u32(w, v);
 }
 
-void hqm_writer_u64(hqm_writer* w, const char* key, uint64_t v) {
-    kv_begin(w, key, HQM_V_U64);
+void pumice_writer_u64(pumice_writer* w, const char* key, uint64_t v) {
+    kv_begin(w, key, PUMICE_V_U64);
     hdr_u64(w, v);
 }
 
-void hqm_writer_f64(hqm_writer* w, const char* key, double v) {
-    kv_begin(w, key, HQM_V_F64);
+void pumice_writer_f64(pumice_writer* w, const char* key, double v) {
+    kv_begin(w, key, PUMICE_V_F64);
     hdr_f64(w, v);
 }
 
-void hqm_writer_bool(hqm_writer* w, const char* key, int v) {
-    kv_begin(w, key, HQM_V_BOOL);
+void pumice_writer_bool(pumice_writer* w, const char* key, int v) {
+    kv_begin(w, key, PUMICE_V_BOOL);
     hdr_u32(w, (uint32_t)(v ? 1 : 0));
 }
 
-void hqm_writer_str(hqm_writer* w, const char* key, const char* s) {
-    kv_begin(w, key, HQM_V_STR);
+void pumice_writer_str(pumice_writer* w, const char* key, const char* s) {
+    kv_begin(w, key, PUMICE_V_STR);
     hdr_str(w, s);
 }
 
-hqm_writer* hqm_writer_open(const char* path) {
-    hqm_writer* w = (hqm_writer*)calloc(1, sizeof(hqm_writer));
+pumice_writer* pumice_writer_open(const char* path) {
+    pumice_writer* w = (pumice_writer*)calloc(1, sizeof(pumice_writer));
     if (w == NULL) return NULL;
     snprintf(w->path, sizeof(w->path), "%s", path);
     snprintf(w->tmp, sizeof(w->tmp), "%s.tmp", path);
     w->f = fopen(w->tmp, "wb+");
     if (w->f == NULL) {
         char dir[512];
-        hqm_dir_of(path, dir, sizeof(dir));
+        pumice_dir_of(path, dir, sizeof(dir));
         if (dir[0] != '\0') CreateDirectoryA(dir, NULL);
         w->f = fopen(w->tmp, "wb+");
     }
@@ -433,13 +432,13 @@ hqm_writer* hqm_writer_open(const char* path) {
         free(w);
         return NULL;
     }
-    w->dataOffset = HQM_HEADER_RESERVE;
+    w->dataOffset = PUMICE_HEADER_RESERVE;
     w->running = w->dataOffset;
-    hqm_writer_u64(w, "hqm.data_offset", (uint64_t)w->dataOffset);
+    pumice_writer_u64(w, "pumice.data_offset", (uint64_t)w->dataOffset);
     return w;
 }
 
-void hqm_writer_tensor(hqm_writer* w, const char* name, int type, const void* data, int64_t bytes, const int64_t* dims, int ndim) {
+void pumice_writer_tensor(pumice_writer* w, const char* name, int type, const void* data, int64_t bytes, const int64_t* dims, int ndim) {
     w->running = (w->running + 31) & ~(int64_t)31;
     int64_t offset = w->running - w->dataOffset;
     hdr_str(w, name);
@@ -453,7 +452,7 @@ void hqm_writer_tensor(hqm_writer* w, const char* name, int type, const void* da
     w->running += bytes;
 }
 
-void hqm_writer_str_array(hqm_writer* w, const char* name, const char* const* arr, int64_t count) {
+void pumice_writer_str_array(pumice_writer* w, const char* name, const char* const* arr, int64_t count) {
     int64_t total = 4;
     for (int64_t i = 0; i < count; i++) total += 4 + (int64_t)strlen(arr[i]);
     uint8_t* buf = (uint8_t*)malloc((size_t)total);
@@ -470,27 +469,27 @@ void hqm_writer_str_array(hqm_writer* w, const char* name, const char* const* ar
         p += len;
     }
     int64_t dims[1] = {total};
-    hqm_writer_tensor(w, name, HQM_T_BYTES, buf, total, dims, 1);
+    pumice_writer_tensor(w, name, PUMICE_T_BYTES, buf, total, dims, 1);
     free(buf);
 }
 
-void hqm_writer_i32(hqm_writer* w, const char* name, const int32_t* data, int64_t count) {
+void pumice_writer_i32(pumice_writer* w, const char* name, const int32_t* data, int64_t count) {
     int64_t dims[1] = {count};
-    hqm_writer_tensor(w, name, HQM_T_I32, data, count * 4, dims, 1);
+    pumice_writer_tensor(w, name, PUMICE_T_I32, data, count * 4, dims, 1);
 }
 
-void hqm_writer_finish(hqm_writer* w) {
+void pumice_writer_finish(pumice_writer* w) {
     if (w == NULL) return;
     int64_t total = 24 + w->hdrLen;
-    if (total > HQM_HEADER_RESERVE) {
-        fprintf(stderr, "hqm: header too large (%lld bytes)\n", (long long)total);
-        hqm_writer_abort(w);
+    if (total > PUMICE_HEADER_RESERVE) {
+        fprintf(stderr, "pumice: header too large (%lld bytes)\n", (long long)total);
+        pumice_writer_abort(w);
         return;
     }
     _fseeki64(w->f, 0, SEEK_SET);
     uint8_t prefix[24];
-    memcpy(prefix, HQM_MAGIC, 4);
-    uint32_t version = HQM_VERSION;
+    memcpy(prefix, PUMICE_MAGIC, 4);
+    uint32_t version = PUMICE_VERSION;
     memcpy(prefix + 4, &version, 4);
     memcpy(prefix + 8, &w->tensorCount, 8);
     memcpy(prefix + 16, &w->kvCount, 8);
@@ -502,7 +501,7 @@ void hqm_writer_finish(hqm_writer* w) {
     free(w);
 }
 
-void hqm_writer_abort(hqm_writer* w) {
+void pumice_writer_abort(pumice_writer* w) {
     if (w == NULL) return;
     if (w->f != NULL) fclose(w->f);
     DeleteFileA(w->tmp);
@@ -510,43 +509,43 @@ void hqm_writer_abort(hqm_writer* w) {
     free(w);
 }
 
-void hqm_write_config(hqm_writer* w, const model_config* spec) {
+void pumice_write_config(pumice_writer* w, const model_config* spec) {
     const model_dims* d = &spec->dims;
-    hqm_writer_str(w, "general.name", spec->name);
-    hqm_writer_str(w, "hqm.shader_dir", spec->shaderDir);
-    hqm_writer_u32(w, "hqm.K", (uint32_t)d->K);
-    hqm_writer_u32(w, "hqm.layer_count", (uint32_t)d->layerCount);
-    hqm_writer_u32(w, "hqm.ffn", (uint32_t)d->ffnN);
-    hqm_writer_u32(w, "hqm.heads", (uint32_t)d->heads);
-    hqm_writer_u32(w, "hqm.kv_heads", (uint32_t)d->kvHeads);
-    hqm_writer_u32(w, "hqm.head_dim", (uint32_t)d->headDim);
-    hqm_writer_u32(w, "hqm.rotary_dim", (uint32_t)d->rotaryDim);
-    hqm_writer_f64(w, "hqm.rope_theta", d->ropeTheta);
-    hqm_writer_u32(w, "hqm.n_qk", (uint32_t)d->nQk);
-    hqm_writer_u32(w, "hqm.n_v", (uint32_t)d->nV);
-    hqm_writer_u32(w, "hqm.dim", (uint32_t)d->dim);
-    hqm_writer_u32(w, "hqm.conv_hist", (uint32_t)d->convHist);
-    hqm_writer_u32(w, "hqm.vocab", (uint32_t)d->vocab);
-    hqm_writer_u32(w, "hqm.eos", (uint32_t)d->eos);
-    hqm_writer_bool(w, "hqm.tied", d->tied);
-    hqm_writer_bool(w, "hqm.pruned", spec->pruned);
-    hqm_writer_u32(w, "hqm.max_ctx", (uint32_t)d->maxCtx);
-    hqm_writer_u32(w, "hqm.prefill_chunk", (uint32_t)d->prefillChunk);
-    hqm_writer_u32(w, "hqm.experts", (uint32_t)d->experts);
-    hqm_writer_u32(w, "hqm.experts_per_tok", (uint32_t)d->expertsPerTok);
-    hqm_writer_u32(w, "hqm.moe_i", (uint32_t)d->moeI);
-    hqm_writer_u32(w, "hqm.experts_vram", (uint32_t)spec->expertsVram);
-    hqm_writer_u32(w, "hqm.embed_quant", (uint32_t)spec->embedQ);
-    hqm_writer_u32(w, "hqm.lm_head_quant", (uint32_t)spec->lmHeadQ);
-    hqm_writer_u64(w, "hqm.fingerprint", hqm_fingerprint(spec));
+    pumice_writer_str(w, "general.name", spec->name);
+    pumice_writer_str(w, "pumice.shader_dir", spec->shaderDir);
+    pumice_writer_u32(w, "pumice.K", (uint32_t)d->K);
+    pumice_writer_u32(w, "pumice.layer_count", (uint32_t)d->layerCount);
+    pumice_writer_u32(w, "pumice.ffn", (uint32_t)d->ffnN);
+    pumice_writer_u32(w, "pumice.heads", (uint32_t)d->heads);
+    pumice_writer_u32(w, "pumice.kv_heads", (uint32_t)d->kvHeads);
+    pumice_writer_u32(w, "pumice.head_dim", (uint32_t)d->headDim);
+    pumice_writer_u32(w, "pumice.rotary_dim", (uint32_t)d->rotaryDim);
+    pumice_writer_f64(w, "pumice.rope_theta", d->ropeTheta);
+    pumice_writer_u32(w, "pumice.n_qk", (uint32_t)d->nQk);
+    pumice_writer_u32(w, "pumice.n_v", (uint32_t)d->nV);
+    pumice_writer_u32(w, "pumice.dim", (uint32_t)d->dim);
+    pumice_writer_u32(w, "pumice.conv_hist", (uint32_t)d->convHist);
+    pumice_writer_u32(w, "pumice.vocab", (uint32_t)d->vocab);
+    pumice_writer_u32(w, "pumice.eos", (uint32_t)d->eos);
+    pumice_writer_bool(w, "pumice.tied", d->tied);
+    pumice_writer_bool(w, "pumice.pruned", spec->pruned);
+    pumice_writer_u32(w, "pumice.max_ctx", (uint32_t)d->maxCtx);
+    pumice_writer_u32(w, "pumice.prefill_chunk", (uint32_t)d->prefillChunk);
+    pumice_writer_u32(w, "pumice.experts", (uint32_t)d->experts);
+    pumice_writer_u32(w, "pumice.experts_per_tok", (uint32_t)d->expertsPerTok);
+    pumice_writer_u32(w, "pumice.moe_i", (uint32_t)d->moeI);
+    pumice_writer_u32(w, "pumice.experts_vram", (uint32_t)spec->expertsVram);
+    pumice_writer_u32(w, "pumice.embed_quant", (uint32_t)spec->embedQ);
+    pumice_writer_u32(w, "pumice.lm_head_quant", (uint32_t)spec->lmHeadQ);
+    pumice_writer_u64(w, "pumice.fingerprint", pumice_fingerprint(spec));
 
     int32_t* tmp = (int32_t*)malloc(sizeof(int32_t) * (size_t)d->layerCount);
     if (tmp == NULL) return;
     for (int i = 0; i < d->layerCount; i++) tmp[i] = spec->layers[i].attn.type;
-    hqm_writer_i32(w, "config.layer_type", tmp, d->layerCount);
+    pumice_writer_i32(w, "config.layer_type", tmp, d->layerCount);
     for (int i = 0; i < d->layerCount; i++) tmp[i] = (int32_t)spec->layers[i].attn.q;
-    hqm_writer_i32(w, "config.layer_attn_quant", tmp, d->layerCount);
+    pumice_writer_i32(w, "config.layer_attn_quant", tmp, d->layerCount);
     for (int i = 0; i < d->layerCount; i++) tmp[i] = (int32_t)spec->layers[i].ffn.q;
-    hqm_writer_i32(w, "config.layer_ffn_quant", tmp, d->layerCount);
+    pumice_writer_i32(w, "config.layer_ffn_quant", tmp, d->layerCount);
     free(tmp);
 }

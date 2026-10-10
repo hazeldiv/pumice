@@ -7,7 +7,7 @@ export interface LayerRow {
 }
 
 export interface ProbeInfo {
-  kind: "safetensors" | "gguf" | "hqm";
+  kind: "safetensors" | "gguf" | "pumice";
   path: string;
   ok: boolean;
   errors: string[];

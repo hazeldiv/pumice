@@ -19,6 +19,15 @@ static inline int quant_block(QuantType q) { return quant_is_q4(q) ? 32 << (q - 
 static inline int quant_bits(QuantType q) { return quant_is_q4(q) ? 4 : (int)q; }
 static inline int quant_scale_bytes(QuantType q) { return quant_is_q4(q) ? 2 : 4; }
 
+static inline int64_t quant_scale_count(QuantType q, int rows, int cols) {
+    if (q == QUANT_FP16) return 0;
+    if (quant_is_q4(q)) {
+        int block = quant_block(q);
+        return (int64_t)cols * ((rows + block - 1) / block);
+    }
+    return (int64_t)rows * ((cols + 255) / 256);
+}
+
 typedef struct {
     uint8_t*   data;
     float*  scale;

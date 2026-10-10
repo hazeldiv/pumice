@@ -22,7 +22,7 @@ function check(name, ok, detail = "") {
 
 function openEngine(storeDir) {
   return addon.createEngine({
-    weights: path.join(root, "model", "Qwen3.6-35B-A3B-5.8gb.hqm"),
+    weights: path.join(root, "model", "Qwen3.6-35B-A3B-5.8gb.pumice"),
     maxCtx: 8192,
     expertsVram: EXPERTS_VRAM,
     kvStoreDir: storeDir,

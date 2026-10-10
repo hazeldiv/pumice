@@ -172,12 +172,12 @@ def _tokenizer_from_gguf(path):
     return _tokenizer_from_parts(*_gguf_tokenizer_meta(path))
 
 
-def _hqm_meta(path):
+def _pumice_meta(path):
     with open(path, "rb") as f:
         r = _GgufReader(f)
         magic = r.read(4)
-        if magic[:3] != b"HQM":
-            raise RuntimeError(f"not an hqm file: {path}")
+        if magic[:3] != b"PUM":
+            raise RuntimeError(f"not an pumice file: {path}")
         r.u32()
         n_tensors = r.u64()
         n_kv = r.u64()
@@ -194,7 +194,7 @@ def _hqm_meta(path):
             elif vtype == 10:
                 kvs[key] = r.u64()
             else:
-                raise RuntimeError(f"unknown hqm kv type {vtype}")
+                raise RuntimeError(f"unknown pumice kv type {vtype}")
         tensors = {}
         for _ in range(n_tensors):
             name = r.string()
@@ -203,15 +203,15 @@ def _hqm_meta(path):
             ttype = r.u32()
             offset = r.u64()
             tensors[name] = (ttype, dims, offset)
-        data_offset = kvs["hqm.data_offset"]
+        data_offset = kvs["pumice.data_offset"]
     return kvs, tensors, data_offset
 
 
-def hqm_meta(path):
-    return _hqm_meta(path)
+def pumice_meta(path):
+    return _pumice_meta(path)
 
 
-def _hqm_read_tensor(path, tensors, data_offset, name):
+def _pumice_read_tensor(path, tensors, data_offset, name):
     ttype, dims, offset = tensors[name]
     size = 1
     for d in dims:
@@ -227,14 +227,14 @@ def _hqm_read_tensor(path, tensors, data_offset, name):
     elif ttype == 5:
         nbytes = size * 4
     else:
-        raise RuntimeError(f"unknown hqm tensor type {ttype}")
+        raise RuntimeError(f"unknown pumice tensor type {ttype}")
     with open(path, "rb") as f:
         f.seek(data_offset + offset)
         return f.read(nbytes)
 
 
-def hqm_read_tensor(path, tensors, data_offset, name):
-    return _hqm_read_tensor(path, tensors, data_offset, name)
+def pumice_read_tensor(path, tensors, data_offset, name):
+    return _pumice_read_tensor(path, tensors, data_offset, name)
 
 
 def _read_str_array(raw):
@@ -249,22 +249,22 @@ def _read_str_array(raw):
     return out
 
 
-def _tokenizer_from_hqm(path):
-    kvs, tensors, data_offset = _hqm_meta(path)
+def _tokenizer_from_pumice(path):
+    kvs, tensors, data_offset = _pumice_meta(path)
     if "tokenizer.json" in tensors:
-        raw = _hqm_read_tensor(path, tensors, data_offset, "tokenizer.json")
+        raw = _pumice_read_tensor(path, tensors, data_offset, "tokenizer.json")
         return Tokenizer.from_str(raw.decode("utf-8"))
     if "tokenizer.tokens" in tensors:
-        tokens = _read_str_array(_hqm_read_tensor(path, tensors, data_offset, "tokenizer.tokens"))
+        tokens = _read_str_array(_pumice_read_tensor(path, tensors, data_offset, "tokenizer.tokens"))
         merges = None
         if "tokenizer.merges" in tensors:
-            merges = _read_str_array(_hqm_read_tensor(path, tensors, data_offset, "tokenizer.merges"))
+            merges = _read_str_array(_pumice_read_tensor(path, tensors, data_offset, "tokenizer.merges"))
         token_type = None
         if "tokenizer.token_type" in tensors:
-            raw = _hqm_read_tensor(path, tensors, data_offset, "tokenizer.token_type")
+            raw = _pumice_read_tensor(path, tensors, data_offset, "tokenizer.token_type")
             token_type = list(struct.unpack("<%di" % (len(raw) // 4), raw))
         return _tokenizer_from_parts(tokens, merges, token_type)
-    raise RuntimeError(f"hqm has no tokenizer: {path}")
+    raise RuntimeError(f"pumice has no tokenizer: {path}")
 
 
 def _read_u32(proc):
@@ -278,9 +278,9 @@ def start_llm(weight_dir, max_ctx=32768, max_new_tokens=128, dump_dir=None, dump
     import shutil
     weight_path = Path(weight_dir).resolve()
     is_gguf = weight_path.is_file() and weight_path.suffix.lower() == ".gguf"
-    is_hqm = weight_path.is_file() and weight_path.suffix.lower() == ".hqm"
-    model_dir = weight_path.parent if (is_gguf or is_hqm) else weight_path
-    do_prune = prune_vocab and not is_hqm
+    is_pumice = weight_path.is_file() and weight_path.suffix.lower() == ".pumice"
+    model_dir = weight_path.parent if (is_gguf or is_pumice) else weight_path
+    do_prune = prune_vocab and not is_pumice
 
     tokenizer_path = (model_dir / "vocab" / "tokenizer.json") if do_prune else (model_dir / "tokenizer.json")
 
@@ -292,8 +292,8 @@ def start_llm(weight_dir, max_ctx=32768, max_new_tokens=128, dump_dir=None, dump
             if src.exists():
                 shutil.copy(src, vocab_dir / name)
 
-    if is_hqm:
-        tokenizer = _tokenizer_from_hqm(weight_path)
+    if is_pumice:
+        tokenizer = _tokenizer_from_pumice(weight_path)
     elif tokenizer_path.exists():
         tokenizer = Tokenizer.from_file(str(tokenizer_path))
     elif is_gguf:

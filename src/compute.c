@@ -1,4 +1,4 @@
-﻿#include <stdint.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,7 +9,7 @@
 #include "generate.h"
 #include "prune.h"
 #include "gguf.h"
-#include "hqm.h"
+#include "pumice.h"
 
 static const char* argval(int argc, char** argv, const char* name, const char* def) {
     for (int i = 1; i + 1 < argc; i++) {
@@ -62,7 +62,7 @@ void serverMain(int argc, char** argv) {
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
 
-    hqm_set_export_dir(exportDir);
+    pumice_set_export_dir(exportDir);
     static model_config spec;
     char cfgErr[256] = {0};
     if (loadModelConfig(&spec, weightDir, quantConfigPath, maxCtxOverride, doPrune, cfgErr, sizeof(cfgErr)) != 0) {
@@ -74,10 +74,10 @@ void serverMain(int argc, char** argv) {
         fprintf(stderr, "server: --gguf given but %s is not a gguf model\n", weightDir);
         exit(1);
     }
-    char hqmPath[512];
-    int hqmSource = hqm_resolve(&spec, weights, hqmPath, sizeof(hqmPath));
-    if (doPrune && !hqmSource) pruneVocab(weights, &spec);
-    parseEos(&spec.dims, hqmSource ? hqmPath : weights, doPrune);
+    char pumicePath[512];
+    int pumiceSource = pumice_resolve(&spec, weights, pumicePath, sizeof(pumicePath));
+    if (doPrune && !pumiceSource) pruneVocab(weights, &spec);
+    parseEos(&spec.dims, pumiceSource ? pumicePath : weights, doPrune);
     weightsSetExport(argflag(argc, argv, "--no-export") ? 0 : 1);
     int expertsVram = atoi(argval(argc, argv, "--experts-vram", "0"));
     if (expertsVram > 0) spec.expertsVram = expertsVram;

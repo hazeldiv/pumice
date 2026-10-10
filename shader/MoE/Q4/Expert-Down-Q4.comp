@@ -1,6 +1,8 @@
 #version 450
 #define TS 256
 #define vec 4
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
 
 layout(local_size_x = TS, local_size_y = 1, local_size_z = 1) in;
 
@@ -16,26 +18,21 @@ layout(push_constant) uniform Params {
 layout(set = 0, binding = 0) readonly restrict buffer H { vec4 h[]; };
 layout(set = 0, binding = 1) readonly restrict buffer Ids { uint ids[]; };
 layout(set = 0, binding = 2) readonly restrict buffer DownV { uvec4 w[]; };
-layout(set = 0, binding = 3) readonly restrict buffer ScaleV { uvec2 scale[]; };
-layout(set = 0, binding = 4) readonly restrict buffer ZeroV { uvec2 zeroPoint[]; };
+layout(set = 0, binding = 3) readonly restrict buffer ScaleV { float16_t scale[]; };
+layout(set = 0, binding = 4) readonly restrict buffer ZeroV { float16_t zeroPoint[]; };
 layout(set = 0, binding = 5) writeonly restrict buffer Partials { float p[]; };
 layout(set = 0, binding = 6) readonly restrict buffer DownR { uvec4 wr[]; };
-layout(set = 0, binding = 7) readonly restrict buffer ScaleR { uvec2 scaleR[]; };
-layout(set = 0, binding = 8) readonly restrict buffer ZeroR { uvec2 zeroPointR[]; };
+layout(set = 0, binding = 7) readonly restrict buffer ScaleR { float16_t scaleR[]; };
+layout(set = 0, binding = 8) readonly restrict buffer ZeroR { float16_t zeroPointR[]; };
 
 shared vec4 hCache[512];
-shared vec4 scaleSub[2][TS];
-shared vec4 zeroSub[2][TS];
+shared float gsumSh[64];
 
 const uvec4 lowShifts  = uvec4(0, 4, 8, 12);
 const uvec4 highShifts = uvec4(16, 20, 24, 28);
 
 vec4 unpackInt4x4(uint packedComponent, uvec4 shiftOffsets) {
     return vec4(uvec4(packedComponent) >> shiftOffsets & uvec4(0xF));
-}
-
-vec4 unpackFp16x4(uvec2 v) {
-    return vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y));
 }
 
 void main() {
@@ -48,101 +45,43 @@ void main() {
     bool useRam = (src != dims.experts - 1) && (src >= dims.vramExperts - 1);
     uint e = useRam ? (src - (dims.vramExperts - 1)) : (src == dims.experts - 1 ? dims.vramExperts - 1 : src);
 
+    uint groupVec = dims.block / vec;
+    uint groups = dims.K / dims.block;
     uint expertW = e * (dims.K / 32) * dims.N;
-    uint nBlocks = (dims.N + dims.block - 1) / dims.block;
-    uint expertS = e * nBlocks * (dims.K / vec);
-    uint sBase = expertS + (j / dims.block) * (dims.K / vec);
+    uint expertS = e * groups * dims.N;
+    uint baseRow = expertW + j;
 
     for (uint i = col; i < dims.K / vec; i += TS) hCache[i] = h[globalSlot * (dims.K / vec) + i];
     barrier();
 
+    for (uint g = col; g < groups; g += TS) {
+        float s = 0.0;
+        for (uint k = 0; k < groupVec; k++) s += dot(hCache[g*groupVec + k], vec4(1.0));
+        gsumSh[g] = s;
+    }
+    barrier();
+
     float acc = 0.0;
-    uint baseRow = expertW + j;
 
-    if (dims.block >= TS) {
-        if (col < dims.K / vec) {
-            if (useRam) {
-                scaleSub[0][col] = unpackFp16x4(scaleR[sBase + col]);
-                zeroSub[0][col] = unpackFp16x4(zeroPointR[sBase + col]);
-            } else {
-                scaleSub[0][col] = unpackFp16x4(scale[sBase + col]);
-                zeroSub[0][col] = unpackFp16x4(zeroPoint[sBase + col]);
-            }
-        }
-
-        uint cur = 0;
-        uint blockCount = 0;
-        for (uint k = 0; k < dims.K / vec; k += 8) {
-            if (k % TS == 0) {
-                barrier();
-                cur = blockCount & 1;
-                if (k + TS < dims.K / vec) {
-                    uint nxt = (blockCount + 1) & 1;
-                    if (k + TS + col < dims.K / vec) {
-                        if (useRam) {
-                            scaleSub[nxt][col] = unpackFp16x4(scaleR[sBase + k + TS + col]);
-                            zeroSub[nxt][col] = unpackFp16x4(zeroPointR[sBase + k + TS + col]);
-                        } else {
-                            scaleSub[nxt][col] = unpackFp16x4(scale[sBase + k + TS + col]);
-                            zeroSub[nxt][col] = unpackFp16x4(zeroPoint[sBase + k + TS + col]);
-                        }
-                    }
-                    blockCount++;
-                }
-            }
-
-            uint ki = k % TS;
-            vec4 xv0 = hCache[k];
-            vec4 xv1 = hCache[k + 1];
-            vec4 xv2 = hCache[k + 2];
-            vec4 xv3 = hCache[k + 3];
-            vec4 xv4 = hCache[k + 4];
-            vec4 xv5 = hCache[k + 5];
-            vec4 xv6 = hCache[k + 6];
-            vec4 xv7 = hCache[k + 7];
-
+    for (uint g = 0; g < groups; g++) {
+        float accg = 0.0;
+        uint kbase = g * groupVec;
+        for (uint k = 0; k < groupVec; k += 8) {
             uvec4 raw = useRam ? wr[baseRow] : w[baseRow];
-            acc += dot(xv0, unpackInt4x4(raw.x, lowShifts) * scaleSub[cur][ki] - zeroSub[cur][ki]);
-            acc += dot(xv1, unpackInt4x4(raw.x, highShifts) * scaleSub[cur][ki + 1] - zeroSub[cur][ki + 1]);
-            acc += dot(xv2, unpackInt4x4(raw.y, lowShifts) * scaleSub[cur][ki + 2] - zeroSub[cur][ki + 2]);
-            acc += dot(xv3, unpackInt4x4(raw.y, highShifts) * scaleSub[cur][ki + 3] - zeroSub[cur][ki + 3]);
-            acc += dot(xv4, unpackInt4x4(raw.z, lowShifts) * scaleSub[cur][ki + 4] - zeroSub[cur][ki + 4]);
-            acc += dot(xv5, unpackInt4x4(raw.z, highShifts) * scaleSub[cur][ki + 5] - zeroSub[cur][ki + 5]);
-            acc += dot(xv6, unpackInt4x4(raw.w, lowShifts) * scaleSub[cur][ki + 6] - zeroSub[cur][ki + 6]);
-            acc += dot(xv7, unpackInt4x4(raw.w, highShifts) * scaleSub[cur][ki + 7] - zeroSub[cur][ki + 7]);
-
+            accg += dot(hCache[kbase+k],   unpackInt4x4(raw.x, lowShifts));
+            accg += dot(hCache[kbase+k+1], unpackInt4x4(raw.x, highShifts));
+            accg += dot(hCache[kbase+k+2], unpackInt4x4(raw.y, lowShifts));
+            accg += dot(hCache[kbase+k+3], unpackInt4x4(raw.y, highShifts));
+            accg += dot(hCache[kbase+k+4], unpackInt4x4(raw.z, lowShifts));
+            accg += dot(hCache[kbase+k+5], unpackInt4x4(raw.z, highShifts));
+            accg += dot(hCache[kbase+k+6], unpackInt4x4(raw.w, lowShifts));
+            accg += dot(hCache[kbase+k+7], unpackInt4x4(raw.w, highShifts));
             baseRow += dims.N;
         }
-    } else {
-        for (uint k = 0; k < dims.K / vec; k += 8) {
-            vec4 xv0 = hCache[k];
-            vec4 xv1 = hCache[k + 1];
-            vec4 xv2 = hCache[k + 2];
-            vec4 xv3 = hCache[k + 3];
-            vec4 xv4 = hCache[k + 4];
-            vec4 xv5 = hCache[k + 5];
-            vec4 xv6 = hCache[k + 6];
-            vec4 xv7 = hCache[k + 7];
-
-            uvec4 raw = useRam ? wr[baseRow] : w[baseRow];
-            uvec2 sc[8];
-            uvec2 zr[8];
-            #pragma unroll
-            for (uint i = 0; i < 8; i++) {
-                sc[i] = useRam ? scaleR[sBase + k + i] : scale[sBase + k + i];
-                zr[i] = useRam ? zeroPointR[sBase + k + i] : zeroPoint[sBase + k + i];
-            }
-            acc += dot(xv0, unpackInt4x4(raw.x, lowShifts) * unpackFp16x4(sc[0]) - unpackFp16x4(zr[0]));
-            acc += dot(xv1, unpackInt4x4(raw.x, highShifts) * unpackFp16x4(sc[1]) - unpackFp16x4(zr[1]));
-            acc += dot(xv2, unpackInt4x4(raw.y, lowShifts) * unpackFp16x4(sc[2]) - unpackFp16x4(zr[2]));
-            acc += dot(xv3, unpackInt4x4(raw.y, highShifts) * unpackFp16x4(sc[3]) - unpackFp16x4(zr[3]));
-            acc += dot(xv4, unpackInt4x4(raw.z, lowShifts) * unpackFp16x4(sc[4]) - unpackFp16x4(zr[4]));
-            acc += dot(xv5, unpackInt4x4(raw.z, highShifts) * unpackFp16x4(sc[5]) - unpackFp16x4(zr[5]));
-            acc += dot(xv6, unpackInt4x4(raw.w, lowShifts) * unpackFp16x4(sc[6]) - unpackFp16x4(zr[6]));
-            acc += dot(xv7, unpackInt4x4(raw.w, highShifts) * unpackFp16x4(sc[7]) - unpackFp16x4(zr[7]));
-
-            baseRow += dims.N;
-        }
+        uint si = expertS + g * dims.N + j;
+        float sc = useRam ? float(scaleR[si]) : float(scale[si]);
+        float zr = useRam ? float(zeroPointR[si]) : float(zeroPoint[si]);
+        acc += sc * accg - zr * gsumSh[g];
     }
 
     p[globalSlot * dims.N + j] = acc;

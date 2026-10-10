@@ -96,7 +96,7 @@ pumice/
             server/models.ts         # scan-folder registry shared by /api/models and /v1
             server/paths.ts          # runtime/dist/models/export/pruned-vocab path resolution + chdir
             server/engine.ts         # EngineManager: addon wrapper, request queue, streaming, scoring
-            server/probe.ts          # model probe: safetensors shard/config checks, gguf+hqm meta, gguf shard groups (§4.8)
+            server/probe.ts          # model probe: safetensors shard/config checks, gguf+pumice meta, gguf shard groups (§4.8)
             server/types.ts          # shared API types
             src/App.tsx  src/api.ts  src/styles.css
                  components/ModelTab.tsx  SamplingTab.tsx  ChatTab.tsx  QuantEditor.tsx
@@ -250,7 +250,7 @@ Pipeline creation (src/pipeline.c) supports two model-agnostic mechanisms, set o
 
 - `getData(seed, M, N)` — float `[M][N]`, pseudo-random in [-1, 1] from a seed-dependent hash of (i, j).
 - `getDataFP16(seed, M, N)` — same values converted to IEEE fp16 via `float_to_fp16`.
-- `getDataINT8(seed, M, N)` / `getDataQ4(seed, M, N)` — per-group asymmetric quantization: `scale = (max-min)/255` (or `/15` for Q4), `zero = -min`, layout `scale[bj*K + row]`, `bj = col/block`. INT8 uses group 256; Q4 uses Q4_1_256 (the block-size variants only come from `quantizeDataQ4`, below). Q4 packs 2 columns per byte, high nibble first.
+- `getDataINT8(seed, M, N)` / `getDataQ4(seed, M, N)` — per-group asymmetric quantization: `scale = (max-min)/255` (or `/15` for Q4), `zero = -min`. INT8 groups 256 consecutive columns per row (layout `scale[bj*K + row]`, `bj = col/block`). Q4 groups `block` consecutive rows (inputs) per column (layout `scale[g*N + col]`, `g = row/block`). Q4 packs 2 columns per byte, high nibble first.
 
 ### 4.2 Block-transposed weight layout — `transpose_block16`
 
@@ -270,12 +270,15 @@ The nibble packing is **independent of the Q4 block size** — only the scale/ze
 
 ### 4.3 Quant scale/zero layout
 
-Q4_1 (`quantizeDataQ4`, block size B = 32 / 64 / 128 / 256 from the quant config): `scale[bj*K + k]` and `zero[bj*K + k]` with `bj = n/B` (asymmetric `scale = (max-min)/15`, `zero = -min`), one value per (output block, input). They are stored as **fp16** (`uvec2[]`, 4 halves per element) at vec index `bj*(K/4) + kvec` (`kvec = k/4`); a 16-k tile at k-tile `t` needs `scale[bj*(K/4) + t*4 + kv]` for `kv = 0..3` (`unpackFp16x4`). INT8 keeps the fp32 `vec4[]` layout with group 256.
+Q4_1 (`quantizeDataQ4`, block size B = 32 / 64 / 128 / 256 from the quant config): a block is **B consecutive k-rows (inputs) for one output column `n`**, so `scale[g*N + n]` and `zero[g*N + n]` with `g = k/B` (asymmetric `scale = (max-min)/15`, `zero = -min`), one value per (input group, output). They are stored as **fp16** (`float16_t[]`). Because `s`/`z` are constant across the block, every Q4 shader dequantizes **per block**:
 
-**Q4_1 block sizes** (`quant_config.json` per layer: `"q4_1_32"` / `"q4_1_64"` / `"q4_1_128"` / `"q4_1_256"`, `int4` = `q4_1_256`). The block size is carried in the HQM layer config, so a re-export happens automatically when it changes; the shaders get it as an extra push constant (`block`). Because one workgroup spans 256 output columns, the dequant differs by size:
+```
+out = s * Σ_{k∈block}(x_k · q_k) − z * Σ_{k∈block} x_k
+```
 
-- **B >= 256** (only `q4_1_256` today): every output in the workgroup shares one scale vector, so the split-K GEMV shaders pre-scale the activations in shared memory once per tile (plus a subgroup zero-point reduction) — the original fast path.
-- **B < 256**: each output column has its own block, so the scale/zero are applied **per column** against the weights in the inner loop (the GEMM2 prefill shaders already did this). That costs decode throughput: on the 2B pruned model, decode is ~45 tok/s at `q4_1_256` and ~29-30 tok/s at `q4_1_64`/`q4_1_128`, ~23 tok/s at `q4_1_32` (wikitext-2 test PPL 19.59 / 17.65 / 17.47 / 17.47 — smaller blocks are more accurate, fp16 scales limit the gain past 128).
+`Σ x_k` is reduced once per workgroup (the activation tile is already in shared memory). INT8 keeps the fp32 `vec4[]` `scale[bj*K + k]` layout with group 256.
+
+**Q4_1 block sizes** (`quant_config.json` per layer: `"q4_1_32"` / `"q4_1_64"` / `"q4_1_128"` / `"q4_1_256"`, `int4` = `q4_1_256`). The block size is carried in the PUMICE layer config, so a re-export happens automatically when it changes; the shaders get it as an extra push constant (`block`). All sizes share one shader path: GEMV/GEMM accumulate raw `Σ x·q` per block and apply `s`,`z` at block boundaries.
 
 ### 4.4 Activations & outputs
 
@@ -324,7 +327,7 @@ Loading is **cache-first and lazy at every level, for every weight class** (matr
 
 **Config & pruning pipeline** (runs before weights, in `serverMain`):
 
-1. `loadModelConfig` (src/model.c) parses `<modelDir>/config.json` (HF: hidden_size, layer count, layer_types, head counts, head_dim, intermediate_size, linear_* geometry, rope_parameters, tie_word_embeddings, vocab_size) with the generic JSON DOM parser (src/json.c) and derives `qkvN`, `projN`, `zqkvN`, `kvRows`, offsets, `rotaryDim`. It then parses `quant_config.json` (name, max_ctx, prefill_chunk, per-layer attn/ffn quant, embed/lm_head quant). **`--quant-config <path>`** overrides the per-directory file for both safetensors and GGUF models (the web UI uses it to pass a UI-generated quant config without touching the model dir; HQM ignores it — quant is baked in). **`vocab` is mode-dependent**: `--prune` → the hardcoded pruned size `MODEL_VOCAB` = 102400 (include/generated_vocab.h); no `--prune` → `config.json`'s original `vocab_size` (248320). `vocab_size` must be read **before** `json_free(hf)` — after the free the pointer dangles (gotcha 35's use-after-free trap, hit again here).
+1. `loadModelConfig` (src/model.c) parses `<modelDir>/config.json` (HF: hidden_size, layer count, layer_types, head counts, head_dim, intermediate_size, linear_* geometry, rope_parameters, tie_word_embeddings, vocab_size) with the generic JSON DOM parser (src/json.c) and derives `qkvN`, `projN`, `zqkvN`, `kvRows`, offsets, `rotaryDim`. It then parses `quant_config.json` (name, max_ctx, prefill_chunk, per-layer attn/ffn quant, embed/lm_head quant). **`--quant-config <path>`** overrides the per-directory file for both safetensors and GGUF models (the web UI uses it to pass a UI-generated quant config without touching the model dir; PUMICE ignores it — quant is baked in). **`vocab` is mode-dependent**: `--prune` → the hardcoded pruned size `MODEL_VOCAB` = 102400 (include/generated_vocab.h); no `--prune` → `config.json`'s original `vocab_size` (248320). `vocab_size` must be read **before** `json_free(hf)` — after the free the pointer dangles (gotcha 35's use-after-free trap, hit again here).
 2. `pruneVocab(modelDir, spec)` (src/prune.c, gated by the `--prune` flag) resolves vocab weights in cache-first order:
    - **weight cache**: if `bin/weights/<name>/embed_<V>_FP16.bin` (and `lmHead_<V>_FP16.bin` for untied models) exists with a matching `{magic, K, V, FP16}` header, skip the gather entirely;
    - **vocab folder**: if `<modelDir>/vocab/embed_tokens.<V>.safetensors` (and `lm_head.<V>` for untied) exists, skip the gather;
@@ -603,21 +606,23 @@ if (tid < 16) {
 }
 ```
 
-INT4 B-load (half of the 32-row `uvec4` selected by k-tile parity):
+INT4 B-load (half of the 32-row `uvec4` selected by k-tile parity; scale/zero are per input block):
 
 ```glsl
 if (tid < 16) {
     uint n = tid;
     uint nGlobal = gl_WorkGroupID.x * TS + n;
-    uint g = nGlobal / 256;
+    uint g = (t * 16u) / dims.block;
+    float s = float(scale[g * dims.N + nGlobal]);
+    float z = float(zeroPoint[g * dims.N + nGlobal]);
     uvec4 raw = B[(t / 2) * dims.N + nGlobal];
     bool hi = ((t & 1) == 1);
     uint c0 = hi ? raw.z : raw.x;
     uint c1 = hi ? raw.w : raw.y;
-    Bsub[0][n] = unpackInt4x4(c0, lowShifts) * scale[g*(dims.K/vec)+t*4+0] - zeroPoint[g*(dims.K/vec)+t*4+0];
-    Bsub[1][n] = unpackInt4x4(c0, highShifts)* scale[g*(dims.K/vec)+t*4+1] - zeroPoint[g*(dims.K/vec)+t*4+1];
-    Bsub[2][n] = unpackInt4x4(c1, lowShifts) * scale[g*(dims.K/vec)+t*4+2] - zeroPoint[g*(dims.K/vec)+t*4+2];
-    Bsub[3][n] = unpackInt4x4(c1, highShifts)* scale[g*(dims.K/vec)+t*4+3] - zeroPoint[g*(dims.K/vec)+t*4+3];
+    Bsub[0][n] = unpackInt4x4(c0, lowShifts)  * s - z;
+    Bsub[1][n] = unpackInt4x4(c0, highShifts) * s - z;
+    Bsub[2][n] = unpackInt4x4(c1, lowShifts)  * s - z;
+    Bsub[3][n] = unpackInt4x4(c1, highShifts) * s - z;
 }
 ```
 
@@ -1712,10 +1717,10 @@ A separate `--debug-sampling` flag (`generatorDumpSamplingDebug`) reads back the
     layers, all FFN/MoE, and the embeddings are identical). The mapping is `hfHead = group·(i % nQk) + i / nQk`
     with `group = nV / nQk`; it only shows up when `nV = 2·nQk` (35B: `nV=32, nQk=16`), which is why the
     2B/9B GGUFs (`nV = nQk = 16`, group 1) always worked. `weights.c` now applies a GGUF-only
-    `permuteValueHeads`/`permuteValueHeadColumns` (a no-op when group is 1, so the safetensors and HQM
-    paths are untouched). Proof: a same-model HQM pair (GGUF-exported vs safetensors-exported) had
+    `permuteValueHeads`/`permuteValueHeadColumns` (a no-op when group is 1, so the safetensors and PUMICE
+    paths are untouched). Proof: a same-model PUMICE pair (GGUF-exported vs safetensors-exported) had
     `proj_*`/`out_*`/`conv_*`/`aLog`/`dtBias` as exact permutations before the fix and byte-identical
-    after. **Note: any HQM exported before this fix has the scramble baked in and must be re-exported.**
+    after. **Note: any PUMICE exported before this fix has the scramble baked in and must be re-exported.**
     Separately, the GGUF source's routed-expert weights genuinely differ from the safetensors
     checkpoint's (same attention, different experts), so the two are not interchangeable for expert
     reference.
@@ -1742,10 +1747,22 @@ A separate `--debug-sampling` flag (`generatorDumpSamplingDebug`) reads back the
     **re-assigns** the added-token ids sequentially (e.g. `248046 → 248289`), which silently corrupts
     the eos id.     Verified by diffing the rebuilt tokenizer against the real HF `tokenizer.json` over
     prose/code/CJK/emoji/special-token inputs: **0 mismatches**. This is GGUF-only (the safetensors and
-    HQM-with-`tokenizer.json` paths already used `tokenizers_new_from_str`), and **no re-export is
-    needed**: the HQM stores the raw `tokenizer.tokens`/`merges`/`token_type` parts and the engine
-    rebuilds the tokenizer at load time, so an existing GGUF-derived HQM is fixed by rebuilding the
+    PUMICE-with-`tokenizer.json` paths already used `tokenizers_new_from_str`), and **no re-export is
+    needed**: the     PUMICE stores the raw `tokenizer.tokens`/`merges`/`token_type` parts and the engine
+    rebuilds the tokenizer at load time, so an existing GGUF-derived PUMICE is fixed by rebuilding the
     engine alone.
+
+73. **Q4 scales are grouped along the input (k) dimension, not the output (n) dimension.** The old
+    layout grouped `B` consecutive output columns per input row (`scale[(n/B)*K + k]`), which forced
+    per-weight dequant `q*s - z`. The new layout groups `B` consecutive inputs per output column
+    (`scale[(k/B)*N + n]`) so `s`/`z` are constant across the reduction block and the shaders hoist the
+    dequant: `out = s·Σ(x·q) − z·Σx`, with `Σx` reduced once per workgroup from the shared activation
+    tile. This makes every block size (32/64/128/256) a single shader path — no `block >= TS` fast path
+    — and the scale/zero arrays are plain `float16_t[]` (no `uvec2` fp16x4 packing). Weight MSE is
+    unchanged vs the old grouping. This is a **format break**: `PUMICE_VERSION` is now `2` and the
+    extension is `.pumice` (magic `"PUM"`), so old `.hqm` files (version 1) are rejected and must be
+    re-exported. The whole format was also renamed internally: `hqm_*` → `pumice_*`, `HQM_*` →
+    `PUMICE_*`, `src/hqm.c` → `src/pumice.c`, KV keys `hqm.*` → `pumice.*`.
 
 
 ---
@@ -1982,7 +1999,7 @@ the project's gcc (see §5).
 `loadTokenizer` in `src/engine.c` resolves the tokenizer exactly like the Python frontend, in this
 order:
 
-1. **HQM** — an embedded `tokenizer.json` tensor (`tokenizers_new_from_str`); otherwise the
+1. **PUMICE** — an embedded `tokenizer.json` tensor (`tokenizers_new_from_str`); otherwise the
    `tokenizer.tokens`/`tokenizer.merges`/`tokenizer.token_type` tensors, turned into byte-level BPE
    blobs.
 2. **GGUF** — `tokenizer.ggml.tokens`/`.merges`/`.token_type` from the GGUF KV metadata.
@@ -2013,7 +2030,7 @@ void engineClose(engine* e);
 ```
 
 `engineOpen` runs the same startup sequence as `serverMain` — `loadModelConfig` (with the optional
-`--quant-config` override, §4.7) → `hqm_resolve` → `pruneVocab` → `parseEos` → `createSession` →
+`--quant-config` override, §4.7) → `pumice_resolve` → `pruneVocab` → `parseEos` → `createSession` →
 `createGenerator` → `loadTokenizer`. `engineGenerate` wraps `generatorSetSampling` + `resetGenerator`
 + `generateTokens` with the per-token decode callback.
 
@@ -2041,7 +2058,7 @@ dir, and exports from the launch cwd's `exported/`.
 |---|---|---|
 | `/api/status` | GET | `{ loaded, info, engine }` |
 | `/api/models` | GET | `{ models, dir }` — the last scan (empty until a folder is scanned) |
-| `/api/models` | POST | `{ dir }` → scan that folder one level for safetensors dirs + `.gguf`/`.hqm` files (GGUF shard groups collapse to one entry, §4.8) |
+| `/api/models` | POST | `{ dir }` → scan that folder one level for safetensors dirs + `.gguf`/`.pumice` files (GGUF shard groups collapse to one entry, §4.8) |
 | `/api/open` | POST | `{ path }` → `{kind:"folder", models, dir}` for a directory (always scanned, single GGUF group included), else `{kind:"model", info}` (probe); 400 if the path does not exist |
 | `/api/probe` | POST | validate + summarize a model (see below) |
 | `/api/load` | POST | write the UI quant config to a temp file, `createEngine`, load |
@@ -2056,13 +2073,13 @@ dir, and exports from the launch cwd's `exported/`.
 `model*.safetensors` glob, and verifies every shard (including the `%05d-of-%05d` sequence) exists;
 for **GGUF** it walks the KV metadata (tolerant `Reader` that streams from the file descriptor, so
 multi-GB files never load into memory) for `block_count`/`full_attention_interval`/`expert_count`/
-`context_length`, subtracting `nextn_predict_layers` (the trailing MTP blocks are not inference layers); for **HQM** it parses the header (KV pairs + tensor directory) and reads the
+`context_length`, subtracting `nextn_predict_layers` (the trailing MTP blocks are not inference layers); for **PUMICE** it parses the header (KV pairs + tensor directory) and reads the
 `config.layer_type`/`layer_attn_quant`/`layer_ffn_quant` int32 tensors. An existing
 `quant_config.json` next to the model pre-fills the per-layer quant table.
 
 The quant config written by `/api/load` has the same shape as `quant_config.json`
 (`name`, `max_ctx`, `prefill_chunk`, `embed`, `lm_head`, optional `experts_vram`, `layers[]`) and is
-passed to the engine through `--quant-config`; the model directory is never modified. HQM models
+passed to the engine through `--quant-config`; the model directory is never modified. PUMICE models
 ignore the quant config (quant is baked into the file) and the UI locks the editor.
 
 ### 14.6 React UI (`webui/src/`)
@@ -2071,10 +2088,10 @@ Three tabs, matching the Gradio feature set:
 
 - **Model** — a `model/` dropdown (A1111-style) plus a free-text path field; probe/validation
   status; a collapsible **Quantization** accordion with a per-layer `attn`/`ffn` `FP16`/`INT8`/
-  `Q4_1_32`/`Q4_1_64`/`Q4_1_128`/`Q4_1_256` selector and "set all" presets (disabled + dimmed for HQM); max context (bounded by
+  `Q4_1_32`/`Q4_1_64`/`Q4_1_128`/`Q4_1_256` selector and "set all" presets (disabled + dimmed for PUMICE); max context (bounded by
   `max_position_embeddings`), prefill chunk; `Embed quant`/`LM head quant` for untied models or a
   single `Embed/LM head quant` for tied models; `Experts in VRAM` only for MoE models; prune-vocab
-  and export-HQM toggles with an export dir. **Load / Export HQM** writes the `.hqm`.
+  and export-PUMICE toggles with an export dir. **Load / Export PUMICE** writes the `.pumice`.
 - **Sampling** — a `Sampling` checkbox reveals temperature / top-k / top-p / min-p / repetition
   penalty / penalty length / presence penalty / seed; a `Max new tokens` checkbox reveals a slider
   capped at the context size; thinking + hide-thinking toggles; system prompt.
@@ -2100,8 +2117,8 @@ node test_webui.mjs        # from the repo root: spawns the server and runs the 
 ```
 
 `test_webui.mjs` starts `webui/server/index.ts` via the local `tsx`, waits for `/api/status`, then
-checks the model scan, probes for HQM/GGUF/safetensors (and a missing-shard rejection), loads the
-pruned 2B HQM, streams a chat reply, serves the built UI, and unloads.
+checks the model scan, probes for PUMICE/GGUF/safetensors (and a missing-shard rejection), loads the
+pruned 2B PUMICE, streams a chat reply, serves the built UI, and unloads.
 
 Installed as a global command (see §14.9):
 
@@ -2133,8 +2150,8 @@ never did), and it exposed two long-standing bugs that the old exit-immediately 
    descriptor pool, clears the caches, and calls `pipelineClearSpec()`; `destroySession` calls it
    (via `dispatch.h`) before tearing down the device.
 
-`main.exe` and the addon now tear down cleanly (exit 0) for HQM, GGUF, and safetensors, and the web
-UI can load/unload/reload models repeatedly — `test_webui.mjs` covers HQM → chat → unload →
+`main.exe` and the addon now tear down cleanly (exit 0) for PUMICE, GGUF, and safetensors, and the web
+UI can load/unload/reload models repeatedly — `test_webui.mjs` covers PUMICE → chat → unload →
 safetensors(+UI quant+prune) → chat → unload.
 
 ### 14.9 npm packaging (`@h4zel/pumice`)
@@ -2317,7 +2334,7 @@ The residual spread is ≤0.3% and consistent with fp16 attention/KV accumulatio
 scoring formula. `tools/ppl_ref.py` on the same span is the check to run when a number looks off.
 
 Other models measured with the same 2% config (`P=4096 D=4096`): mixed-quant 2B safetensors 13.499,
-BF16 GGUF 13.500, pruned HQM (102,400 vocab) 14.004, unpruned HQM 14.937.
+BF16 GGUF 13.500, pruned PUMICE (102,400 vocab) 14.004, unpruned PUMICE 14.937.
 
 ### 15.6 Using it
 
@@ -2491,11 +2508,11 @@ the M1 path; a 10 MB pool exercises eviction, cold restore and disk budgets.
 | 512 KB disk budget | 282 cold deletions, generation still correct |
 | 600-token prompt + 96-token reply, turn 2 | resumes at 592 (prompt end), warm == cold |
 | 3 interleaved 2000-token conversations | 9 snapshots, all resume; survives restart |
-| model switch A (safetensors) -> B (HQM) -> A | 2 fingerprint dirs, A resumes at 784 |
+| model switch A (safetensors) -> B (PUMICE) -> A | 2 fingerprint dirs, A resumes at 784 |
 | reload with a larger `maxCtx` (2048 -> 8192) | cache preserved, resumes at 1488 |
 | corrupt one `mirror.bin` slot | CRC rejects it, full prefill, output == cold |
 
-**35B-A3B** (`node test_35b.mjs`, `expertsVram=64`, `model/Qwen3.6-35B-A3B-5.8gb.hqm`, 600-token prompt):
+**35B-A3B** (`node test_35b.mjs`, `expertsVram=64`, `model/Qwen3.6-35B-A3B-5.8gb.pumice`, 600-token prompt):
 load 68 s, turn 1 generates, turn 2 restores at 592, warm == cold, snapshots survive restart.
 
 ### 16.9 35B memory footprint (and the "VRAM weights live in RAM" illusion)
@@ -2512,7 +2529,7 @@ design: the 192 routed experts that are not in VRAM must live in the host RAM po
 
 The only levers on the host pool are the VRAM/CPU split (VRAM is 7.9 GB here, so ~64 experts is the
 practical maximum), reducing the non-expert device footprint to admit more experts, or backing the pool
-with the on-disk HQM (a future LFRU/mmap swap). Note that at 64 experts prefill is PCIe-bound: the
+with the on-disk PUMICE (a future LFRU/mmap swap). Note that at 64 experts prefill is PCIe-bound: the
 prompt is re-read against ~192 host experts per token per layer (~9 s/token at 1400 tokens, far slower
 than the documented decode figure, which used a short prompt).
 
@@ -2622,7 +2639,7 @@ rest into `content`, in both streaming (`delta.reasoning_content`) and non-strea
 
 ### 17.6 Verification
 
-`node test_v1.mjs` (2B HQM auto-loaded, greedy):
+`node test_v1.mjs` (2B PUMICE auto-loaded, greedy):
 
 | Check | Result |
 |---|---|
@@ -2661,7 +2678,7 @@ surface above. Add a custom provider (README has the copy-paste block):
       "npm": "@ai-sdk/openai-compatible",
       "name": "Pumice (local)",
       "options": { "baseURL": "http://127.0.0.1:8787/v1" },
-      "models": { "Qwen3.5-2B-1.6gb.hqm": { "name": "Qwen3.5 2B (local)", "limit": { "context": 32768, "output": 8192 } } }
+      "models": { "Qwen3.5-2B-1.6gb.pumice": { "name": "Qwen3.5 2B (local)", "limit": { "context": 32768, "output": 8192 } } }
     }
   }
 }

@@ -20,7 +20,7 @@ function check(name, ok, detail = "") {
 
 function openWith(storeDir, overrides = {}) {
   return addon.createEngine({
-    weights: path.join(root, "model", "Qwen3.5-2B"),
+    weights: path.join(root, "model", "Qwen3.5-2B-BF16.gguf"),
     maxCtx: 8192,
     prune: true,
     kvStoreDir: storeDir,
@@ -224,7 +224,7 @@ async function main() {
   addon.destroyEngine(e);
 
   e = await openWith(switchStore, {
-    weights: path.join(root, "model", "Qwen3.5-2B-1.6gb.hqm"),
+    weights: path.join(root, "model", "Qwen3.5-2B-1.6gb.pumice"),
     prune: false,
   });
   const bIds = Array.from(addon.tokenize(e, text, false)).slice(0, 800);
