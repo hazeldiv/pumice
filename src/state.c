@@ -113,6 +113,13 @@ model_state createState(session s, const model_config* spec, int maxM, int vocab
     st.qkvRaw = createZeroed(s, (int64_t)sizeof(float) * maxM * d->qkvN, "qkvRaw");
     st.gAct = createZeroed(s, (int64_t)sizeof(float) * maxM * d->ffnN, "gAct");
     st.uAct = createZeroed(s, (int64_t)sizeof(float) * maxM * d->ffnN, "uAct");
+    int maxRed = d->K;
+    if (d->ffnN > maxRed) maxRed = d->ffnN;
+    if (d->qOff > maxRed) maxRed = d->qOff;
+    if (d->nV * d->dim > maxRed) maxRed = d->nV * d->dim;
+    int aBlocks = (maxRed + ACT_QUANT_BLOCK - 1) / ACT_QUANT_BLOCK;
+    st.a8 = createZeroed(s, (int64_t)maxM * maxRed, "a8");
+    st.aScale = createZeroed(s, (int64_t)sizeof(uint16_t) * maxM * aBlocks, "aScale");
 
     if (d->experts > 0) {
         int slots = d->expertsPerTok + 1;
@@ -129,15 +136,16 @@ model_state createState(session s, const model_config* spec, int maxM, int vocab
         st.moeP = createZeroed(s, (int64_t)sizeof(float) * maxM * slots * d->K, "moeP");
     }
 
-    buffer* bufs[35 + 6 * MODEL_MAX_LAYERS] = {
+    buffer* bufs[37 + 6 * MODEL_MAX_LAYERS] = {
         &st.h, &st.act, &st.embStaged, &st.embOut, &st.yGated, &st.attnOut, &st.gAttn, &st.qOut,
         &st.qProj, &st.kProj, &st.vProj, &st.zProj, &st.aProj, &st.bProj,
         &st.maxValue, &st.maxIndex, &st.result,
         &st.gAct, &st.uAct, &st.invRms, &st.qkvRaw, &st.gemvPartial, &st.qkvPartial,
         &st.ffnPartial, &st.linprojPartial, &st.attPartial, &st.smSum, &st.logits, &st.attScores,
+        &st.a8, &st.aScale,
         &st.moeIds, &st.moeWeights, &st.moeSharedW, &st.moeXn, &st.moeH, &st.moeP
     };
-    int nb = 35;
+    int nb = 37;
     for (int L = 0; L < d->layerCount; L++) {
         if (spec->layers[L].attn.type == ATTENTION_FULL) {
             bufs[nb++] = &st.kCache[L];
@@ -148,7 +156,7 @@ model_state createState(session s, const model_config* spec, int maxM, int vocab
             bufs[nb++] = &st.vZero[L];
         }
     }
-    buffer transfer[35 + 6 * MODEL_MAX_LAYERS];
+    buffer transfer[37 + 6 * MODEL_MAX_LAYERS];
     for (int i = 0; i < nb; i++) transfer[i] = *bufs[i];
     createTransferAndCopy(s.dev.device, s.dev.queue, transfer, nb);
     for (int i = 0; i < nb; i++) releaseStaging(s.dev.device, bufs[i]);
@@ -212,6 +220,8 @@ void destroyState(session s, model_state* st) {
     destroyBuffer(s.dev.device, st->qkvRaw);
     destroyBuffer(s.dev.device, st->gAct);
     destroyBuffer(s.dev.device, st->uAct);
+    destroyBuffer(s.dev.device, st->a8);
+    destroyBuffer(s.dev.device, st->aScale);
     if (st->moeIds.buffer != VK_NULL_HANDLE) {
         destroyBuffer(s.dev.device, st->moeIds);
         destroyBuffer(s.dev.device, st->moeWeights);

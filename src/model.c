@@ -10,7 +10,7 @@
 
 const char* model_shader(const char* base, QuantType q) {
     static char buf[160];
-    const char* suffix = (q == QUANT_FP16) ? "Q16" : (q == QUANT_INT8) ? "Q8" : "Q4";
+    const char* suffix = (q == QUANT_FP16) ? "Q16" : quant_is_q8(q) ? "Q8" : "Q4";
     snprintf(buf, sizeof(buf), "%s-%s.spv", base, suffix);
     return buf;
 }
@@ -18,11 +18,15 @@ const char* model_shader(const char* base, QuantType q) {
 static QuantType parse_quant(const char* s, QuantType def) {
     if (s == NULL) return def;
     if (strcmp(s, "fp16") == 0) return QUANT_FP16;
-    if (strcmp(s, "int8") == 0) return QUANT_INT8;
-    if (strcmp(s, "q4_1_32") == 0) return QUANT_Q4_32;
-    if (strcmp(s, "q4_1_64") == 0) return QUANT_Q4_64;
-    if (strcmp(s, "q4_1_128") == 0) return QUANT_Q4_128;
-    if (strcmp(s, "q4_1_256") == 0 || strcmp(s, "int4") == 0) return QUANT_Q4_256;
+    if (strcmp(s, "int8") == 0) return QUANT_Q8_256;
+    if (strcmp(s, "q8_32") == 0) return QUANT_Q8_32;
+    if (strcmp(s, "q8_64") == 0) return QUANT_Q8_64;
+    if (strcmp(s, "q8_128") == 0) return QUANT_Q8_128;
+    if (strcmp(s, "q8_256") == 0) return QUANT_Q8_256;
+    if (strcmp(s, "q4_32") == 0 || strcmp(s, "q4_1_32") == 0) return QUANT_Q4_32;
+    if (strcmp(s, "q4_64") == 0 || strcmp(s, "q4_1_64") == 0) return QUANT_Q4_64;
+    if (strcmp(s, "q4_128") == 0 || strcmp(s, "q4_1_128") == 0) return QUANT_Q4_128;
+    if (strcmp(s, "q4_256") == 0 || strcmp(s, "q4_1_256") == 0 || strcmp(s, "int4") == 0) return QUANT_Q4_256;
     return def;
 }
 

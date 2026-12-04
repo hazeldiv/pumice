@@ -10,7 +10,6 @@
 typedef struct tensor {
     buffer data;
     buffer scale;
-    buffer zero;
     QuantType q;
     int rows;
     int cols;
@@ -19,10 +18,8 @@ typedef struct tensor {
 typedef struct expert_pool {
     buffer vramData;
     buffer vramScale;
-    buffer vramZero;
     buffer ramData;
     buffer ramScale;
-    buffer ramZero;
     int vramExperts;
     int ramBase;
     int expertCount;

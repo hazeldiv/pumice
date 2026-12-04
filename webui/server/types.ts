@@ -1,4 +1,8 @@
-export type Quant = "fp16" | "int8" | "q4_1_32" | "q4_1_64" | "q4_1_128" | "q4_1_256";
+export const QUANTS = ["fp16", "q8_32", "q8_64", "q8_128", "q8_256", "q4_1_32", "q4_1_64", "q4_1_128", "q4_1_256"] as const;
+
+export type Quant = (typeof QUANTS)[number];
+
+export const QUANT_SET: ReadonlySet<string> = new Set(QUANTS);
 
 export interface LayerRow {
   type: string;

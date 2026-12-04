@@ -1,0 +1,90 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+
+#define SUB 64
+
+layout(local_size_x = SUB, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint M; uint N; uint K; uint block; } p;
+
+layout(set = 0, binding = 0) readonly buffer A8 { int8_t a8[]; };
+layout(set = 0, binding = 1) readonly buffer AScale { float16_t aScale[]; };
+layout(set = 0, binding = 2) readonly buffer W4 { uvec4 w[]; };
+layout(set = 0, binding = 3) readonly buffer WScale { float16_t wScale[]; };
+layout(set = 0, binding = 4) writeonly buffer Out { float outv[]; };
+
+shared int32_t Csh[256];
+shared float fac[256];
+shared float total[256];
+shared int8_t Bsh[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint mBase = gl_WorkGroupID.y * 16u;
+    uint nBase = gl_WorkGroupID.x * 16u;
+    if (mBase >= p.M) return;
+    uint blocks = (p.K + 63u) / 64u;
+
+    for (uint i = tid; i < 256u; i += SUB) { fac[i] = 0.0; total[i] = 0.0; }
+    barrier();
+
+    uint segLen = p.block < 64u ? p.block : 64u;
+    uint segsPerWb = p.block / segLen;
+    uint wbCount = p.K / p.block;
+
+    coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A;
+    coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B;
+    coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C;
+
+    for (uint wb = 0; wb < wbCount; wb++) {
+        for (uint seg = 0; seg < segsPerWb; seg++) {
+            uint kStart = wb * p.block + seg * segLen;
+            C = coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+            for (uint k16 = 0; k16 < segLen; k16 += 16u) {
+                uint kk = kStart + k16;
+                uint uidx = (kk / 32u) * p.N + nBase;
+                bool hi = ((kk & 31u) == 16u);
+                for (uint n = tid; n < 16u; n += SUB) {
+                    uvec4 raw = w[uidx + n];
+                    uint c0 = hi ? raw.z : raw.x;
+                    uint c1 = hi ? raw.w : raw.y;
+                    for (uint j = 0; j < 8u; j++) {
+                        Bsh[n * 16u + j] = int8_t(bitfieldExtract(int(c0), int(j) * 4, 4));
+                        Bsh[n * 16u + 8u + j] = int8_t(bitfieldExtract(int(c1), int(j) * 4, 4));
+                    }
+                }
+                barrier();
+                coopMatLoad(A, a8, mBase * p.K + kk, p.K, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(B, Bsh, 0u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+                C = coopMatMulAdd(A, B, C);
+                barrier();
+            }
+            coopMatStore(C, Csh, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            barrier();
+            uint aBlk = kStart / 64u;
+            for (uint i = tid; i < 256u; i += SUB) {
+                uint r = i / 16u;
+                fac[i] += float(Csh[i]) * float(aScale[(mBase + r) * blocks + aBlk]);
+            }
+            barrier();
+        }
+        for (uint i = tid; i < 256u; i += SUB) {
+            uint c = i % 16u;
+            uint n = nBase + c;
+            total[i] += fac[i] * float(wScale[wb * p.N + n]);
+            fac[i] = 0.0;
+        }
+        barrier();
+    }
+    for (uint i = tid; i < 256u; i += SUB) {
+        uint r = i / 16u;
+        uint c = i % 16u;
+        outv[(mBase + r) * p.N + nBase + c] = total[i];
+    }
+}

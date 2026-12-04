@@ -4,6 +4,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
 
 layout(local_size_x = TS, local_size_y = 1, local_size_z = 1) in;
 
@@ -11,20 +12,19 @@ layout(push_constant) uniform Dimensions {
     uint M;
     uint N;
     uint K;
+    uint block;
 } dims;
 
 layout(set = 0, binding = 0) readonly restrict buffer PartialBuffer { vec4 PgPu[]; };
 layout(set = 0, binding = 1) readonly restrict buffer MatrixB { uvec4 B[]; };
 layout(set = 0, binding = 2) writeonly restrict buffer PartialOutBuffer { float P[]; };
-layout(set = 0, binding = 3) readonly restrict buffer MatrixD { vec4 scale[]; };
-layout(set = 0, binding = 4) readonly restrict buffer MatrixE { vec4 zeroPoint[]; };
+layout(set = 0, binding = 3) readonly restrict buffer MatrixD { float16_t scale[]; };
 
 shared vec4 asSub[2][TS];
-shared float sub_sums[(TS + 31) / 32];
 
-vec4 unpackUint8x4(uint packedData) {
-    uvec4 bytes = (uvec4(packedData) >> uvec4(0, 8, 16, 24)) & uvec4(0xFF);
-    return vec4(bytes);
+vec4 unpackInt8x4(uint p) {
+    return vec4(ivec4(bitfieldExtract(int(p), 0, 8), bitfieldExtract(int(p), 8, 8),
+                      bitfieldExtract(int(p), 16, 8), bitfieldExtract(int(p), 24, 8)));
 }
 
 vec4 loadAct(uint idx) {
@@ -40,57 +40,40 @@ vec4 loadAct(uint idx) {
 void main() {
     uint col = gl_LocalInvocationID.x;
     uint chunk = gl_WorkGroupID.y;
-    uint globalCol = gl_WorkGroupID.x*TS + col;
+    uint globalCol = gl_WorkGroupID.x * TS + col;
     if (globalCol >= dims.N) return;
-    uint scaleIdx = gl_WorkGroupID.x * dims.K / vec + col;
-
-    float ztot = 0.0;
-    float acc = 0.0;
+    uint groupVec = dims.block / vec;
+    uint groupsPerTile = (TS * vec) / dims.block;
     uint numTiles = (dims.K + TS - 1) / TS / vec;
-    if (chunk < numTiles) {
-        vec4 act = loadAct(chunk*TS + col);
-        asSub[0][col] = act * scale[chunk*TS + scaleIdx];
-        float zp = subgroupAdd(dot(act * zeroPoint[chunk*TS + scaleIdx], vec4(1.0)));
-        if (subgroupElect()) {
-            sub_sums[gl_SubgroupID] = zp;
-        }
-    }
 
-    barrier();
-    if (chunk < numTiles) {
-        for (uint i = 0; i < gl_NumSubgroups; i++) ztot += sub_sums[i];
-    }
+    float acc = 0.0;
+    if (chunk < numTiles) asSub[0][col] = loadAct(chunk * TS + col);
 
     uint it = 0;
     for (uint t = chunk; t < numTiles; t += 4u) {
-        uint cur = it & 1, nxt = (it+1) & 1;
+        uint cur = it & 1, nxt = (it + 1) & 1;
         uint nextTile = t + 4u;
-        if (nextTile < numTiles) {
-            vec4 act = loadAct(nextTile*TS + col);
-            asSub[nxt][col] = act * scale[nextTile*TS + scaleIdx];
-            float zp = subgroupAdd(dot(act * zeroPoint[nextTile*TS + scaleIdx], vec4(1.0)));
-            if (subgroupElect()) {
-                sub_sums[gl_SubgroupID] = zp;
-            }
-        }
+        if (nextTile < numTiles) asSub[nxt][col] = loadAct(nextTile * TS + col);
         barrier();
-        if (nextTile < numTiles) {
-            for (uint i = 0; i < gl_NumSubgroups; i++) ztot += sub_sums[i];
-        }
 
         uint baseRow = t * (TS / 4) * dims.N;
-        #pragma unroll
-        for (uint k=0;k<TS; k+=4) {
-            uvec4 rawInput = B[baseRow + globalCol];
-            acc += dot(asSub[cur][k], unpackUint8x4(rawInput.x));
-            acc += dot(asSub[cur][k+1], unpackUint8x4(rawInput.y));
-            acc += dot(asSub[cur][k+2], unpackUint8x4(rawInput.z));
-            acc += dot(asSub[cur][k+3], unpackUint8x4(rawInput.w));
-            baseRow += dims.N;
+        uint gBase = t * groupsPerTile;
+        for (uint g = 0; g < groupsPerTile; g++) {
+            float accg = 0.0;
+            uint kbase = g * groupVec;
+            for (uint k = 0; k < groupVec; k += 4) {
+                uvec4 raw = B[baseRow + globalCol];
+                accg += dot(asSub[cur][kbase + k],     unpackInt8x4(raw.x));
+                accg += dot(asSub[cur][kbase + k + 1], unpackInt8x4(raw.y));
+                accg += dot(asSub[cur][kbase + k + 2], unpackInt8x4(raw.z));
+                accg += dot(asSub[cur][kbase + k + 3], unpackInt8x4(raw.w));
+                baseRow += dims.N;
+            }
+            acc += float(scale[(gBase + g) * dims.N + globalCol]) * accg;
         }
 
         barrier();
         it++;
     }
-    P[chunk * dims.N + globalCol] = acc - ztot;
+    P[chunk * dims.N + globalCol] = acc;
 }

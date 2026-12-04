@@ -7,26 +7,24 @@
 
 layout(local_size_x = TS, local_size_y = TS, local_size_z = 1) in;
 
-layout(push_constant) uniform Dimensions { uint M; uint N; uint K; } dims;
+layout(push_constant) uniform Dimensions { uint M; uint N; uint K; uint block; } dims;
 
 layout(set = 0, binding = 0) readonly restrict buffer MatrixA { vec4 x[]; };
 layout(set = 0, binding = 1) readonly restrict buffer MatrixB { vec4 gamma[]; };
 layout(set = 0, binding = 2) readonly restrict buffer MatrixC { uvec4 gate[]; };
 layout(set = 0, binding = 3) readonly restrict buffer MatrixD { uvec4 up[]; };
 layout(set = 0, binding = 4) writeonly restrict buffer MatrixE { float y[]; };
-layout(set = 0, binding = 5) readonly restrict buffer MatrixF { vec4 scaleGate[]; };
-layout(set = 0, binding = 6) readonly restrict buffer MatrixG { vec4 zeroPointGate[]; };
-layout(set = 0, binding = 7) readonly restrict buffer MatrixH { vec4 scaleUp[]; };
-layout(set = 0, binding = 8) readonly restrict buffer MatrixI { vec4 zeroPointUp[]; };
-layout(set = 0, binding = 9) readonly restrict buffer InvRms { float invRms[]; };
+layout(set = 0, binding = 5) readonly restrict buffer MatrixF { float16_t scaleGate[]; };
+layout(set = 0, binding = 6) readonly restrict buffer MatrixH { float16_t scaleUp[]; };
+layout(set = 0, binding = 7) readonly restrict buffer InvRms { float invRms[]; };
 
 shared vec4 Asub[4][TS];
 shared vec4 BgSub[4][TN];
 shared vec4 BuSub[4][TN];
 
-vec4 unpackUint8x4(uint packedData) {
-    uvec4 bytes = (uvec4(packedData) >> uvec4(0, 8, 16, 24)) & uvec4(0xFF);
-    return vec4(bytes);
+vec4 unpackInt8x4(uint p) {
+    return vec4(ivec4(bitfieldExtract(int(p), 0, 8), bitfieldExtract(int(p), 8, 8),
+                      bitfieldExtract(int(p), 16, 8), bitfieldExtract(int(p), 24, 8)));
 }
 
 void main() {
@@ -35,7 +33,6 @@ void main() {
     uint tid = row * TS + col;
     uint mGlobal = gl_WorkGroupID.y * TS + row;
     uint nBase = gl_WorkGroupID.x * TN;
-    uint g = nBase / 256;
 
     float accGate0 = 0.0;
     float accGate1 = 0.0;
@@ -43,6 +40,7 @@ void main() {
     float accUp1 = 0.0;
 
     for (uint t = 0; t < dims.K / TS; t++) {
+        uint g = (t * 16u) / dims.block;
         if (tid < 64) {
             uint m = tid / 4;
             uint kv = tid % 4;
@@ -50,20 +48,21 @@ void main() {
             Asub[kv][m] = x[mg * (dims.K / vec) + t * 4 + kv] * gamma[t * 4 + kv] * invRms[mg];
         }
         if (tid < 32) {
-            uint ng = nBase + tid;
-            uvec4 rawGate = gate[t * dims.N + ng];
-            BgSub[0][tid] = unpackUint8x4(rawGate.x) * scaleGate[g*(dims.K/vec)+t*4+0] - zeroPointGate[g*(dims.K/vec)+t*4+0];
-            BgSub[1][tid] = unpackUint8x4(rawGate.y) * scaleGate[g*(dims.K/vec)+t*4+1] - zeroPointGate[g*(dims.K/vec)+t*4+1];
-            BgSub[2][tid] = unpackUint8x4(rawGate.z) * scaleGate[g*(dims.K/vec)+t*4+2] - zeroPointGate[g*(dims.K/vec)+t*4+2];
-            BgSub[3][tid] = unpackUint8x4(rawGate.w) * scaleGate[g*(dims.K/vec)+t*4+3] - zeroPointGate[g*(dims.K/vec)+t*4+3];
+            uint c = tid;
+            float sg = float(scaleGate[g * dims.N + nBase + c]);
+            uvec4 rawGate = gate[t * dims.N + nBase + c];
+            BgSub[0][c] = unpackInt8x4(rawGate.x) * sg;
+            BgSub[1][c] = unpackInt8x4(rawGate.y) * sg;
+            BgSub[2][c] = unpackInt8x4(rawGate.z) * sg;
+            BgSub[3][c] = unpackInt8x4(rawGate.w) * sg;
         } else if (tid < 64) {
             uint c = tid - 32;
-            uint ng = nBase + c;
-            uvec4 rawUp = up[t * dims.N + ng];
-            BuSub[0][c] = unpackUint8x4(rawUp.x) * scaleUp[g*(dims.K/vec)+t*4+0] - zeroPointUp[g*(dims.K/vec)+t*4+0];
-            BuSub[1][c] = unpackUint8x4(rawUp.y) * scaleUp[g*(dims.K/vec)+t*4+1] - zeroPointUp[g*(dims.K/vec)+t*4+1];
-            BuSub[2][c] = unpackUint8x4(rawUp.z) * scaleUp[g*(dims.K/vec)+t*4+2] - zeroPointUp[g*(dims.K/vec)+t*4+2];
-            BuSub[3][c] = unpackUint8x4(rawUp.w) * scaleUp[g*(dims.K/vec)+t*4+3] - zeroPointUp[g*(dims.K/vec)+t*4+3];
+            float su = float(scaleUp[g * dims.N + nBase + c]);
+            uvec4 rawUp = up[t * dims.N + nBase + c];
+            BuSub[0][c] = unpackInt8x4(rawUp.x) * su;
+            BuSub[1][c] = unpackInt8x4(rawUp.y) * su;
+            BuSub[2][c] = unpackInt8x4(rawUp.z) * su;
+            BuSub[3][c] = unpackInt8x4(rawUp.w) * su;
         }
         barrier();
         #pragma unroll

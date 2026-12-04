@@ -9,6 +9,7 @@
 #define MAX_PENALTY_LEN 1024
 #define ATT_MAX_CHUNKS 1024
 #define ATT_CHUNK_TOKENS 256
+#define ACT_QUANT_BLOCK 64
 
 typedef enum {
     ATTENTION_NONE,

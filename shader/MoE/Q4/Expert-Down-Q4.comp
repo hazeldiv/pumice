@@ -19,20 +19,20 @@ layout(set = 0, binding = 0) readonly restrict buffer H { vec4 h[]; };
 layout(set = 0, binding = 1) readonly restrict buffer Ids { uint ids[]; };
 layout(set = 0, binding = 2) readonly restrict buffer DownV { uvec4 w[]; };
 layout(set = 0, binding = 3) readonly restrict buffer ScaleV { float16_t scale[]; };
-layout(set = 0, binding = 4) readonly restrict buffer ZeroV { float16_t zeroPoint[]; };
-layout(set = 0, binding = 5) writeonly restrict buffer Partials { float p[]; };
-layout(set = 0, binding = 6) readonly restrict buffer DownR { uvec4 wr[]; };
-layout(set = 0, binding = 7) readonly restrict buffer ScaleR { float16_t scaleR[]; };
-layout(set = 0, binding = 8) readonly restrict buffer ZeroR { float16_t zeroPointR[]; };
+layout(set = 0, binding = 4) writeonly restrict buffer Partials { float p[]; };
+layout(set = 0, binding = 5) readonly restrict buffer DownR { uvec4 wr[]; };
+layout(set = 0, binding = 6) readonly restrict buffer ScaleR { float16_t scaleR[]; };
 
 shared vec4 hCache[512];
-shared float gsumSh[64];
 
-const uvec4 lowShifts  = uvec4(0, 4, 8, 12);
-const uvec4 highShifts = uvec4(16, 20, 24, 28);
+vec4 unpackInt4x4(uint p) {
+    return vec4(ivec4(bitfieldExtract(int(p), 0, 4), bitfieldExtract(int(p), 4, 4),
+                      bitfieldExtract(int(p), 8, 4), bitfieldExtract(int(p), 12, 4)));
+}
 
-vec4 unpackInt4x4(uint packedComponent, uvec4 shiftOffsets) {
-    return vec4(uvec4(packedComponent) >> shiftOffsets & uvec4(0xF));
+vec4 unpackInt4x4High(uint p) {
+    return vec4(ivec4(bitfieldExtract(int(p), 16, 4), bitfieldExtract(int(p), 20, 4),
+                      bitfieldExtract(int(p), 24, 4), bitfieldExtract(int(p), 28, 4)));
 }
 
 void main() {
@@ -54,13 +54,6 @@ void main() {
     for (uint i = col; i < dims.K / vec; i += TS) hCache[i] = h[globalSlot * (dims.K / vec) + i];
     barrier();
 
-    for (uint g = col; g < groups; g += TS) {
-        float s = 0.0;
-        for (uint k = 0; k < groupVec; k++) s += dot(hCache[g*groupVec + k], vec4(1.0));
-        gsumSh[g] = s;
-    }
-    barrier();
-
     float acc = 0.0;
 
     for (uint g = 0; g < groups; g++) {
@@ -68,20 +61,19 @@ void main() {
         uint kbase = g * groupVec;
         for (uint k = 0; k < groupVec; k += 8) {
             uvec4 raw = useRam ? wr[baseRow] : w[baseRow];
-            accg += dot(hCache[kbase+k],   unpackInt4x4(raw.x, lowShifts));
-            accg += dot(hCache[kbase+k+1], unpackInt4x4(raw.x, highShifts));
-            accg += dot(hCache[kbase+k+2], unpackInt4x4(raw.y, lowShifts));
-            accg += dot(hCache[kbase+k+3], unpackInt4x4(raw.y, highShifts));
-            accg += dot(hCache[kbase+k+4], unpackInt4x4(raw.z, lowShifts));
-            accg += dot(hCache[kbase+k+5], unpackInt4x4(raw.z, highShifts));
-            accg += dot(hCache[kbase+k+6], unpackInt4x4(raw.w, lowShifts));
-            accg += dot(hCache[kbase+k+7], unpackInt4x4(raw.w, highShifts));
+            accg += dot(hCache[kbase + k],     unpackInt4x4(raw.x));
+            accg += dot(hCache[kbase + k + 1], unpackInt4x4High(raw.x));
+            accg += dot(hCache[kbase + k + 2], unpackInt4x4(raw.y));
+            accg += dot(hCache[kbase + k + 3], unpackInt4x4High(raw.y));
+            accg += dot(hCache[kbase + k + 4], unpackInt4x4(raw.z));
+            accg += dot(hCache[kbase + k + 5], unpackInt4x4High(raw.z));
+            accg += dot(hCache[kbase + k + 6], unpackInt4x4(raw.w));
+            accg += dot(hCache[kbase + k + 7], unpackInt4x4High(raw.w));
             baseRow += dims.N;
         }
         uint si = expertS + g * dims.N + j;
         float sc = useRam ? float(scaleR[si]) : float(scale[si]);
-        float zr = useRam ? float(zeroPointR[si]) : float(zeroPoint[si]);
-        acc += sc * accg - zr * gsumSh[g];
+        acc += sc * accg;
     }
 
     p[globalSlot * dims.N + j] = acc;

@@ -1,13 +1,12 @@
 import path from "node:path";
 import type { LoadOptions } from "./engine";
 import { exportRoot, launchCwd } from "./paths";
-import type { ProbeInfo, Quant, QuantConfig } from "./types";
-
-const QUANT_VALUES = new Set(["fp16", "int8", "q4_1_32", "q4_1_64", "q4_1_128", "q4_1_256"]);
+import { QUANT_SET, type ProbeInfo, type Quant, type QuantConfig } from "./types";
 
 export function toQuant(value: unknown, fallback: Quant = "fp16"): Quant {
   const s = String(value ?? "");
-  return (QUANT_VALUES.has(s) ? s : fallback) as Quant;
+  if (s === "int8") return "q8_256";
+  return (QUANT_SET.has(s) ? s : fallback) as Quant;
 }
 
 export function resolveInput(target: string): string {

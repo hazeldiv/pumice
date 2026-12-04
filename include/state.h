@@ -58,6 +58,8 @@ typedef struct model_state {
     buffer qkvRaw;
     buffer gAct;
     buffer uAct;
+    buffer a8;
+    buffer aScale;
     buffer logits;
     buffer moeIds;
     buffer moeWeights;

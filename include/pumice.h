@@ -6,7 +6,7 @@
 #include "model.h"
 
 #define PUMICE_MAGIC "PUM"
-#define PUMICE_VERSION 2
+#define PUMICE_VERSION 3
 #define PUMICE_HEADER_RESERVE (16 * 1024 * 1024)
 
 enum {

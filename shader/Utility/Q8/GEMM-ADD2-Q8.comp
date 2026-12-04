@@ -7,24 +7,23 @@
 
 layout(local_size_x = TS, local_size_y = TS, local_size_z = 1) in;
 
-layout(push_constant) uniform Dimensions { uint M; uint N; uint K; } dims;
+layout(push_constant) uniform Dimensions { uint M; uint N; uint K; uint block; } dims;
 
 layout(set = 0, binding = 0) readonly restrict buffer MatrixA { vec4 A[]; };
 layout(set = 0, binding = 1) readonly restrict buffer MatrixB { uvec4 B[]; };
 layout(set = 0, binding = 2) writeonly restrict buffer MatrixC { float C[]; };
-layout(set = 0, binding = 3) readonly restrict buffer MatrixD { vec4 scale[]; };
-layout(set = 0, binding = 4) readonly restrict buffer MatrixE { vec4 zeroPoint[]; };
-layout(set = 0, binding = 5) readonly restrict buffer MatrixR { float R[]; };
+layout(set = 0, binding = 3) readonly restrict buffer MatrixD { float16_t scale[]; };
+layout(set = 0, binding = 4) readonly restrict buffer MatrixR { float R[]; };
 
 shared vec4 Asub[2][4][TS];
 shared vec4 Bsub[2][4][TN];
 
-vec4 unpackUint8x4(uint packedData) {
-    uvec4 bytes = (uvec4(packedData) >> uvec4(0, 8, 16, 24)) & uvec4(0xFF);
-    return vec4(bytes);
+vec4 unpackInt8x4(uint p) {
+    return vec4(ivec4(bitfieldExtract(int(p), 0, 8), bitfieldExtract(int(p), 8, 8),
+                      bitfieldExtract(int(p), 16, 8), bitfieldExtract(int(p), 24, 8)));
 }
 
-void loadTiles(uint t, uint buf, uint tid, uint nBase, uint g) {
+void loadTiles(uint t, uint buf, uint tid, uint nBase) {
     if (tid < 64) {
         uint m = tid / 4;
         uint kv = tid % 4;
@@ -32,11 +31,13 @@ void loadTiles(uint t, uint buf, uint tid, uint nBase, uint g) {
     }
     if (tid < 32) {
         uint c = tid;
+        uint g = (t * 16u) / dims.block;
+        float s = float(scale[g * dims.N + nBase + c]);
         uvec4 raw = B[t * dims.N + nBase + c];
-        Bsub[buf][0][c] = unpackUint8x4(raw.x) * scale[g*(dims.K/vec)+t*4+0] - zeroPoint[g*(dims.K/vec)+t*4+0];
-        Bsub[buf][1][c] = unpackUint8x4(raw.y) * scale[g*(dims.K/vec)+t*4+1] - zeroPoint[g*(dims.K/vec)+t*4+1];
-        Bsub[buf][2][c] = unpackUint8x4(raw.z) * scale[g*(dims.K/vec)+t*4+2] - zeroPoint[g*(dims.K/vec)+t*4+2];
-        Bsub[buf][3][c] = unpackUint8x4(raw.w) * scale[g*(dims.K/vec)+t*4+3] - zeroPoint[g*(dims.K/vec)+t*4+3];
+        Bsub[buf][0][c] = unpackInt8x4(raw.x) * s;
+        Bsub[buf][1][c] = unpackInt8x4(raw.y) * s;
+        Bsub[buf][2][c] = unpackInt8x4(raw.z) * s;
+        Bsub[buf][3][c] = unpackInt8x4(raw.w) * s;
     }
 }
 
@@ -46,17 +47,16 @@ void main() {
     uint tid = row * TS + col;
     uint mGlobal = gl_WorkGroupID.y * TS + row;
     uint nBase = gl_WorkGroupID.x * TN;
-    uint g = nBase / 256;
 
     float acc0 = 0.0;
     float acc1 = 0.0;
 
     uint numTiles = dims.K / TS;
-    loadTiles(0, 0u, tid, nBase, g);
+    loadTiles(0, 0u, tid, nBase);
     barrier();
     for (uint t = 0; t < numTiles; t++) {
         uint cur = t & 1u;
-        if (t + 1 < numTiles) loadTiles(t + 1, cur ^ 1u, tid, nBase, g);
+        if (t + 1 < numTiles) loadTiles(t + 1, cur ^ 1u, tid, nBase);
         #pragma unroll
         for (uint kv = 0; kv < 4; kv++) {
             vec4 a = Asub[cur][kv][row];

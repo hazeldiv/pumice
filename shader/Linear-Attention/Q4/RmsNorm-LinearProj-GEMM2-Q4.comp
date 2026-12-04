@@ -19,17 +19,19 @@ layout(set = 0, binding = 6) writeonly restrict buffer MatrixZ { float zOut[]; }
 layout(set = 0, binding = 7) writeonly restrict buffer MatrixH { float aOut[]; };
 layout(set = 0, binding = 8) writeonly restrict buffer MatrixI { float bOut[]; };
 layout(set = 0, binding = 9) readonly restrict buffer MatrixJ { float16_t scale[]; };
-layout(set = 0, binding = 10) readonly restrict buffer MatrixK { float16_t zeroPoint[]; };
-layout(set = 0, binding = 11) readonly restrict buffer InvRms { float invRms[]; };
+layout(set = 0, binding = 10) readonly restrict buffer InvRms { float invRms[]; };
 
 shared vec4 Asub[4][TS];
 shared vec4 Bsub[4][TN];
 
-const uvec4 lowShifts  = uvec4(0, 4, 8, 12);
-const uvec4 highShifts = uvec4(16, 20, 24, 28);
+vec4 unpackInt4x4(uint p) {
+    return vec4(ivec4(bitfieldExtract(int(p), 0, 4), bitfieldExtract(int(p), 4, 4),
+                      bitfieldExtract(int(p), 8, 4), bitfieldExtract(int(p), 12, 4)));
+}
 
-vec4 unpackInt4x4(uint packedComponent, uvec4 shiftOffsets) {
-    return vec4(uvec4(packedComponent) >> shiftOffsets & uvec4(0xF));
+vec4 unpackInt4x4High(uint p) {
+    return vec4(ivec4(bitfieldExtract(int(p), 16, 4), bitfieldExtract(int(p), 20, 4),
+                      bitfieldExtract(int(p), 24, 4), bitfieldExtract(int(p), 28, 4)));
 }
 
 void main() {
@@ -43,6 +45,7 @@ void main() {
     float acc1 = 0.0;
 
     for (uint t = 0; t < dims.K / TS; t++) {
+        uint g = (t * 16u) / dims.block;
         if (tid < 64) {
             uint m = tid / 4;
             uint kv = tid % 4;
@@ -51,17 +54,15 @@ void main() {
         }
         if (tid < 32) {
             uint c = tid;
-            uint g = (t * 16u) / dims.block;
             float s = float(scale[g * dims.N + nBase + c]);
-            float z = float(zeroPoint[g * dims.N + nBase + c]);
-            uvec4 raw = w[(t / 2) * dims.N + nBase + tid];
+            uvec4 raw = w[(t / 2) * dims.N + nBase + c];
             bool hi = ((t & 1) == 1);
-            uint r0 = hi ? raw.z : raw.x;
-            uint r1 = hi ? raw.w : raw.y;
-            Bsub[0][tid] = unpackInt4x4(r0, lowShifts)  * s - z;
-            Bsub[1][tid] = unpackInt4x4(r0, highShifts) * s - z;
-            Bsub[2][tid] = unpackInt4x4(r1, lowShifts)  * s - z;
-            Bsub[3][tid] = unpackInt4x4(r1, highShifts) * s - z;
+            uint c0 = hi ? raw.z : raw.x;
+            uint c1 = hi ? raw.w : raw.y;
+            Bsub[0][c] = unpackInt4x4(c0)     * s;
+            Bsub[1][c] = unpackInt4x4High(c0) * s;
+            Bsub[2][c] = unpackInt4x4(c1)     * s;
+            Bsub[3][c] = unpackInt4x4High(c1) * s;
         }
         barrier();
         #pragma unroll
@@ -80,12 +81,12 @@ void main() {
     else if (ng < dims.zOff)    vOut[mGlobal * (dims.zOff - dims.vOff) + (ng - dims.vOff)] = acc0;
     else if (ng < dims.aOff)    zOut[mGlobal * (dims.zOff - dims.vOff) + (ng - dims.zOff)] = acc0;
     else if (ng < dims.bOff)    aOut[mGlobal * (dims.bOff - dims.aOff) + (ng - dims.aOff)] = acc0;
-    else                    bOut[mGlobal * (dims.bOff - dims.aOff) + (ng - dims.bOff)] = acc0;
+    else                        bOut[mGlobal * (dims.bOff - dims.aOff) + (ng - dims.bOff)] = acc0;
     ng = n0 + 1;
     if (ng < dims.kOff)         qOut[mGlobal * dims.kOff + ng] = acc1;
     else if (ng < dims.vOff)    kOut[mGlobal * dims.kOff + (ng - dims.kOff)] = acc1;
     else if (ng < dims.zOff)    vOut[mGlobal * (dims.zOff - dims.vOff) + (ng - dims.vOff)] = acc1;
     else if (ng < dims.aOff)    zOut[mGlobal * (dims.zOff - dims.vOff) + (ng - dims.zOff)] = acc1;
     else if (ng < dims.bOff)    aOut[mGlobal * (dims.bOff - dims.aOff) + (ng - dims.aOff)] = acc1;
-    else                    bOut[mGlobal * (dims.bOff - dims.aOff) + (ng - dims.bOff)] = acc1;
+    else                        bOut[mGlobal * (dims.bOff - dims.aOff) + (ng - dims.bOff)] = acc1;
 }

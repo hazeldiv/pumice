@@ -7,6 +7,8 @@ typedef struct device {
     VkDevice device;
     VkQueue queue;
     VkPhysicalDevice physicalDevice;
+    int coopMatrix;
+    uint32_t subgroupSize;
 } device;
 
 device createDevice();

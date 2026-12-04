@@ -32,7 +32,6 @@ typedef struct {
     uint8_t* data;
     int dataBytes;
     void* scale;
-    void* zero;
     int scaleCount;
 } cachedTensor;
 
@@ -134,7 +133,7 @@ static cachedTensor* cacheFind(const char* name, QuantType q) {
     return NULL;
 }
 
-static cachedTensor* cacheStore(const char* name, QuantType q, int rows, int cols, uint8_t* data, int dataBytes, void* scale, void* zero, int scaleCount) {
+static cachedTensor* cacheStore(const char* name, QuantType q, int rows, int cols, uint8_t* data, int dataBytes, void* scale, int scaleCount) {
     if (tensorCacheCount >= TENSOR_CACHE_MAX) fatal("tensor cache overflow");
     cachedTensor* ct = &tensorCache[tensorCacheCount++];
     memset(ct, 0, sizeof(cachedTensor));
@@ -145,7 +144,6 @@ static cachedTensor* cacheStore(const char* name, QuantType q, int rows, int col
     ct->data = data;
     ct->dataBytes = dataBytes;
     ct->scale = scale;
-    ct->zero = zero;
     ct->scaleCount = scaleCount;
     return ct;
 }
@@ -154,7 +152,6 @@ static void cacheClear(void) {
     for (int i = 0; i < tensorCacheCount; i++) {
         free(tensorCache[i].data);
         free(tensorCache[i].scale);
-        free(tensorCache[i].zero);
     }
     tensorCacheCount = 0;
 }
@@ -163,10 +160,8 @@ static void cacheRelease(cachedTensor* ct) {
     if (ct == NULL) return;
     free(ct->data);
     free(ct->scale);
-    free(ct->zero);
     ct->data = NULL;
     ct->scale = NULL;
-    ct->zero = NULL;
 }
 
 static int tensorHave(const char* name, QuantType q, int rows, int cols) {
@@ -180,13 +175,12 @@ static cachedTensor* pumiceReadQuant(const char* name, QuantType q, int rows, in
     const pumice_tensor* t = pumice_tensor_find(&g_pumice, name);
     if (t == NULL) fatal("pumice missing tensor");
     int64_t dataBytes = (q == QUANT_FP16 ? (int64_t)rows * cols * 2 :
-                         q == QUANT_INT8 ? (int64_t)rows * cols :
+                         quant_is_q8(q) ? (int64_t)rows * cols :
                          (int64_t)rows * cols / 2) * experts;
     int scaleCount = (int)(quant_scale_count(q, rows, cols) * experts);
     uint8_t* data = (uint8_t*)pumice_tensor_read(&g_pumice, t, NULL);
     if (data == NULL) fatal("pumice tensor read error");
     void* scale = NULL;
-    void* zero = NULL;
     if (q != QUANT_FP16) {
         int64_t scaleBytes = (int64_t)quant_scale_bytes(q) * scaleCount;
         char sub[96];
@@ -196,30 +190,21 @@ static cachedTensor* pumiceReadQuant(const char* name, QuantType q, int rows, in
         if (ts == NULL) fatal("pumice missing scale");
         scale = pumice_tensor_read(&g_pumice, ts, &got);
         if (scale == NULL || got != scaleBytes) fatal("pumice scale size mismatch, re-export model");
-        snprintf(sub, sizeof(sub), "%s.zero", name);
-        const pumice_tensor* tz = pumice_tensor_find(&g_pumice, sub);
-        if (tz == NULL) fatal("pumice missing zero");
-        zero = pumice_tensor_read(&g_pumice, tz, &got);
-        if (zero == NULL || got != scaleBytes) fatal("pumice zero size mismatch, re-export model");
     }
-    return cacheStore(name, q, rows, cols, data, (int)dataBytes, scale, zero, scaleCount);
+    return cacheStore(name, q, rows, cols, data, (int)dataBytes, scale, scaleCount);
 }
 
 static void pumiceExportTensor(const cachedTensor* ct) {
     if (g_pumiceWriter == NULL) return;
-    int type = ct->q == QUANT_FP16 ? PUMICE_T_FP16 : ct->q == QUANT_INT8 ? PUMICE_T_INT8 : PUMICE_T_INT4;
+    int type = ct->q == QUANT_FP16 ? PUMICE_T_FP16 : quant_is_q8(ct->q) ? PUMICE_T_INT8 : PUMICE_T_INT4;
     int64_t dims[2] = {ct->rows, ct->cols};
     pumice_writer_tensor(g_pumiceWriter, ct->name, type, ct->data, ct->dataBytes, dims, 2);
     if (ct->q != QUANT_FP16) {
         char sub[96];
         int64_t sd[1] = {ct->scaleCount};
-        int scaleBytes = quant_scale_bytes(ct->q);
-        int scaleType = scaleBytes == 2 ? PUMICE_T_FP16 : PUMICE_T_F32;
-        int64_t total = (int64_t)scaleBytes * ct->scaleCount;
+        int64_t total = (int64_t)quant_scale_bytes(ct->q) * ct->scaleCount;
         snprintf(sub, sizeof(sub), "%s.scale", ct->name);
-        pumice_writer_tensor(g_pumiceWriter, sub, scaleType, ct->scale, total, sd, 1);
-        snprintf(sub, sizeof(sub), "%s.zero", ct->name);
-        pumice_writer_tensor(g_pumiceWriter, sub, scaleType, ct->zero, total, sd, 1);
+        pumice_writer_tensor(g_pumiceWriter, sub, PUMICE_T_FP16, ct->scale, total, sd, 1);
     }
 }
 
@@ -229,13 +214,9 @@ static void pumiceExportPool(const cachedTensor* ct, int experts) {
     pumice_writer_tensor(g_pumiceWriter, ct->name, PUMICE_T_INT4, ct->data, ct->dataBytes, dims, 3);
     char sub[96];
     int64_t sd[1] = {ct->scaleCount};
-    int scaleBytes = quant_scale_bytes(ct->q);
-    int scaleType = scaleBytes == 2 ? PUMICE_T_FP16 : PUMICE_T_F32;
-    int64_t total = (int64_t)scaleBytes * ct->scaleCount;
+    int64_t total = (int64_t)quant_scale_bytes(ct->q) * ct->scaleCount;
     snprintf(sub, sizeof(sub), "%s.scale", ct->name);
-    pumice_writer_tensor(g_pumiceWriter, sub, scaleType, ct->scale, total, sd, 1);
-    snprintf(sub, sizeof(sub), "%s.zero", ct->name);
-    pumice_writer_tensor(g_pumiceWriter, sub, scaleType, ct->zero, total, sd, 1);
+    pumice_writer_tensor(g_pumiceWriter, sub, PUMICE_T_FP16, ct->scale, total, sd, 1);
 }
 
 static uint16_t* scaleToFp16(const float* src, int count) {
@@ -255,28 +236,19 @@ static cachedTensor* tensorBuild(const char* name, QuantType q, int rows, int co
         uint16_t* tw = (uint16_t*)malloc(sizeof(uint16_t) * total);
         transpose_block16((uint8_t*)w, (uint8_t*)tw, rows, cols, QUANT_FP16);
         free(w);
-        ct = cacheStore(name, q, rows, cols, (uint8_t*)tw, (int)(total * 2), NULL, NULL, 0);
+        ct = cacheStore(name, q, rows, cols, (uint8_t*)tw, (int)(total * 2), NULL, 0);
     } else {
-        QuantizedData qd = (q == QUANT_INT8) ? quantizeDataINT8(mat, rows, cols) : quantizeDataQ4(mat, rows, cols, q);
+        QuantizedData qd = quant_is_q8(q) ? quantizeDataQ8(mat, rows, cols, q) : quantizeDataQ4(mat, rows, cols, q);
         if (wscale != 1.0f) {
-            for (int i = 0; i < scaleCount; i++) {
-                qd.scale[i] *= wscale;
-                qd.z[i] *= wscale;
-            }
+            for (int i = 0; i < scaleCount; i++) qd.scale[i] *= wscale;
         }
-        int dataBytes = (q == QUANT_INT8) ? rows * cols : rows * cols / 2;
+        int dataBytes = quant_is_q8(q) ? rows * cols : rows * cols / 2;
         uint8_t* tw = (uint8_t*)malloc(dataBytes);
         transpose_block16(qd.data, tw, rows, cols, q);
         free(qd.data);
-        void* scale = qd.scale;
-        void* zero = qd.z;
-        if (quant_is_q4(q)) {
-            scale = scaleToFp16(qd.scale, scaleCount);
-            zero = scaleToFp16(qd.z, scaleCount);
-            free(qd.scale);
-            free(qd.z);
-        }
-        ct = cacheStore(name, q, rows, cols, tw, dataBytes, scale, zero, scaleCount);
+        void* scale = scaleToFp16(qd.scale, scaleCount);
+        free(qd.scale);
+        ct = cacheStore(name, q, rows, cols, tw, dataBytes, scale, scaleCount);
     }
     pumiceExportTensor(ct);
     return ct;
@@ -312,10 +284,6 @@ static void loadTensorInto(session s, tensor* t, const char* name, int layer, in
         t->scale = createBufferNamed(s.dev.device, s.dev.physicalDevice, ct->scale, scaleBytes * ct->scaleCount, MEMORY_VRAM, label);
         countBuffer(label, layer, t->scale);
         registerWeightBuffer(&t->scale);
-        snprintf(label, sizeof(label), "%s-zero", name);
-        t->zero = createBufferNamed(s.dev.device, s.dev.physicalDevice, ct->zero, scaleBytes * ct->scaleCount, MEMORY_VRAM, label);
-        countBuffer(label, layer, t->zero);
-        registerWeightBuffer(&t->zero);
     }
     cacheRelease(ct);
 }
@@ -323,7 +291,6 @@ static void loadTensorInto(session s, tensor* t, const char* name, int layer, in
 static void destroyTensor(session s, tensor* t) {
     if (t->data.buffer != VK_NULL_HANDLE) destroyBuffer(s.dev.device, t->data);
     if (t->scale.buffer != VK_NULL_HANDLE) destroyBuffer(s.dev.device, t->scale);
-    if (t->zero.buffer != VK_NULL_HANDLE) destroyBuffer(s.dev.device, t->zero);
 }
 
 static void lname(char* buf, size_t cap, int L, const char* sub) {
@@ -562,7 +529,7 @@ static void loadEmbedLike(session s, const char* const* candPaths, int candCount
         uint16_t* tw = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)K * V);
         transpose_block16((uint8_t*)eng, (uint8_t*)tw, K, V, QUANT_FP16);
         free(eng);
-        ct = cacheStore(name, QUANT_FP16, K, V, (uint8_t*)tw, K * V * 2, NULL, NULL, 0);
+        ct = cacheStore(name, QUANT_FP16, K, V, (uint8_t*)tw, K * V * 2, NULL, 0);
         pumiceExportTensor(ct);
         if (opened) safetensors_close(&sfCand);
     }
@@ -621,7 +588,7 @@ static buffer loadRouterFp16(session s, const char* hfName, int K, int N, const 
         uint16_t* tw = (uint16_t*)malloc((size_t)bytes);
         transpose_block16((uint8_t*)eng, (uint8_t*)tw, K, N, QUANT_FP16);
         free(eng);
-        ct = cacheStore(cacheName, QUANT_FP16, K, N, (uint8_t*)tw, (int)bytes, NULL, NULL, 0);
+        ct = cacheStore(cacheName, QUANT_FP16, K, N, (uint8_t*)tw, (int)bytes, NULL, 0);
         pumiceExportTensor(ct);
     }
     buffer b = createBufferNamed(s.dev.device, s.dev.physicalDevice, ct->data, ct->dataBytes, MEMORY_VRAM, cacheName);
@@ -651,21 +618,16 @@ static void expertPoolSplit(session s, expert_pool* p, const expert_pool_build* 
 
     uint8_t* vramData;
     uint16_t* vramScale;
-    uint16_t* vramZero;
     if (ramCount == 0) {
         vramData = b->ct->data;
         vramScale = (uint16_t*)b->ct->scale;
-        vramZero = (uint16_t*)b->ct->zero;
     } else {
         vramData = (uint8_t*)malloc((size_t)(dataStride * vramCount));
         vramScale = (uint16_t*)malloc((size_t)(scaleStride * vramCount));
-        vramZero = (uint16_t*)malloc((size_t)(scaleStride * vramCount));
         memcpy(vramData, b->ct->data, (size_t)(dataStride * vramExperts));
         memcpy(vramData + dataStride * vramExperts, (uint8_t*)b->ct->data + dataStride * (experts - 1), (size_t)dataStride);
         memcpy(vramScale, b->ct->scale, (size_t)(scaleStride * vramExperts));
         memcpy((uint8_t*)vramScale + scaleStride * vramExperts, (uint8_t*)b->ct->scale + scaleStride * (experts - 1), (size_t)scaleStride);
-        memcpy(vramZero, b->ct->zero, (size_t)(scaleStride * vramExperts));
-        memcpy((uint8_t*)vramZero + scaleStride * vramExperts, (uint8_t*)b->ct->zero + scaleStride * (experts - 1), (size_t)scaleStride);
     }
 
     char name[80];
@@ -673,11 +635,8 @@ static void expertPoolSplit(session s, expert_pool* p, const expert_pool_build* 
     p->vramData = createBufferNamed(s.dev.device, s.dev.physicalDevice, vramData, dataStride * vramCount, MEMORY_VRAM, name);
     snprintf(name, sizeof(name), "%s%d-vram-scale", label, layer);
     p->vramScale = createBufferNamed(s.dev.device, s.dev.physicalDevice, vramScale, scaleStride * vramCount, MEMORY_VRAM, name);
-    snprintf(name, sizeof(name), "%s%d-vram-zero", label, layer);
-    p->vramZero = createBufferNamed(s.dev.device, s.dev.physicalDevice, vramZero, scaleStride * vramCount, MEMORY_VRAM, name);
     registerWeightBuffer(&p->vramData);
     registerWeightBuffer(&p->vramScale);
-    registerWeightBuffer(&p->vramZero);
 
     if (ramCount > 0) {
         snprintf(name, sizeof(name), "%s%d-ram", label, layer);
@@ -688,16 +647,11 @@ static void expertPoolSplit(session s, expert_pool* p, const expert_pool_build* 
         p->ramScale = createBufferNamed(s.dev.device, s.dev.physicalDevice,
                                         (uint8_t*)b->ct->scale + scaleStride * vramExperts,
                                         scaleStride * ramCount, MEMORY_RAM, name);
-        snprintf(name, sizeof(name), "%s%d-ram-zero", label, layer);
-        p->ramZero = createBufferNamed(s.dev.device, s.dev.physicalDevice,
-                                       (uint8_t*)b->ct->zero + scaleStride * vramExperts,
-                                       scaleStride * ramCount, MEMORY_RAM, name);
     }
 
     if (vramData != b->ct->data) {
         free(vramData);
         free(vramScale);
-        free(vramZero);
     }
 
     p->vramExperts = vramCount;
@@ -709,10 +663,8 @@ static void expertPoolSplit(session s, expert_pool* p, const expert_pool_build* 
 static void destroyExpertPool(session s, expert_pool* p) {
     destroyBuffer(s.dev.device, p->vramData);
     destroyBuffer(s.dev.device, p->vramScale);
-    destroyBuffer(s.dev.device, p->vramZero);
     if (p->ramData.buffer != VK_NULL_HANDLE) destroyBuffer(s.dev.device, p->ramData);
     if (p->ramScale.buffer != VK_NULL_HANDLE) destroyBuffer(s.dev.device, p->ramScale);
-    if (p->ramZero.buffer != VK_NULL_HANDLE) destroyBuffer(s.dev.device, p->ramZero);
 }
 
 static cachedTensor* expertPoolAcquire(const char* cacheName, QuantType q, int rows, int cols, int experts) {
@@ -738,7 +690,6 @@ static void expertPoolBuildLayer(const safetensors* sf, const char* hfName, cons
     int64_t dataBytes = (int64_t)rows * cols / 2;
     uint8_t* poolData = (uint8_t*)malloc((size_t)(dataBytes * experts));
     uint16_t* poolScale = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)scaleCount * experts);
-    uint16_t* poolZero = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)scaleCount * experts);
 
     for (int e = 0; e < experts; e++) {
         float* eng = NULL;
@@ -790,15 +741,11 @@ static void expertPoolBuildLayer(const safetensors* sf, const char* hfName, cons
         free(eng);
         transpose_block16(qd.data, poolData + (size_t)e * dataBytes, rows, cols, q);
         free(qd.data);
-        for (int i = 0; i < scaleCount; i++) {
-            poolScale[(size_t)e * scaleCount + i] = float_to_fp16(qd.scale[i]);
-            poolZero[(size_t)e * scaleCount + i] = float_to_fp16(qd.z[i]);
-        }
+        for (int i = 0; i < scaleCount; i++) poolScale[(size_t)e * scaleCount + i] = float_to_fp16(qd.scale[i]);
         free(qd.scale);
-        free(qd.z);
     }
 
-    out->ct = cacheStore(cacheName, q, rows, cols, poolData, (int)(dataBytes * experts), poolScale, poolZero, scaleCount * experts);
+    out->ct = cacheStore(cacheName, q, rows, cols, poolData, (int)(dataBytes * experts), poolScale, scaleCount * experts);
     pumiceExportPool(out->ct, experts);
     snprintf(out->name, sizeof(out->name), "%s", cacheName);
     out->rows = rows;

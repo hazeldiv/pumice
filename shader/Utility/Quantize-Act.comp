@@ -1,0 +1,38 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint M; uint K; uint block; uint applyRms; } p;
+
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer Gamma { float gamma[]; };
+layout(set = 0, binding = 2) readonly buffer InvRms { float invRms[]; };
+layout(set = 0, binding = 3) writeonly buffer A8 { int8_t a8[]; };
+layout(set = 0, binding = 4) writeonly buffer AScale { float16_t aScale[]; };
+
+void main() {
+    uint bx = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint blocks = (p.K + p.block - 1u) / p.block;
+    uint k = bx * p.block + tid;
+
+    float v = 0.0;
+    if (k < p.K) {
+        v = x[row * p.K + k];
+        if (p.applyRms != 0u) v = v * gamma[k] * invRms[row];
+    }
+
+    float mx = subgroupMax(abs(v));
+    float s = mx > 0.0 ? mx / 127.0 : 1.0;
+    if (tid == 0u) aScale[row * blocks + bx] = float16_t(s);
+    if (k < p.K) {
+        int q = int(round(v / s));
+        q = clamp(q, -127, 127);
+        a8[row * p.K + k] = int8_t(q);
+    }
+}

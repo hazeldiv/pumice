@@ -1,10 +1,20 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { ProbeInfo, Quant } from "./types";
+import { QUANT_SET, type ProbeInfo, type Quant } from "./types";
 
-const QUANT_BY_VALUE: Record<number, Quant> = { 4: "q4_1_32", 5: "q4_1_64", 6: "q4_1_128", 7: "q4_1_256", 8: "int8", 16: "fp16" };
+const QUANT_BY_VALUE: Record<number, Quant> = {
+  4: "q4_1_32", 5: "q4_1_64", 6: "q4_1_128", 7: "q4_1_256",
+  9: "q8_32", 10: "q8_64", 11: "q8_128", 12: "q8_256",
+  16: "fp16",
+};
 const TYPE_BY_VALUE: Record<number, string> = { 1: "full_attention", 2: "linear_attention" };
-const QUANT_VALUES = new Set<string>(["fp16", "int8", "q4_1_32", "q4_1_64", "q4_1_128", "q4_1_256"]);
+const QUANT_VALUES = QUANT_SET;
+
+function normalizeQuant(value: unknown): Quant {
+  const s = String(value ?? "");
+  if (s === "int8") return "q8_256";
+  return (QUANT_VALUES.has(s) ? s : "fp16") as Quant;
+}
 const DEFAULT_MAX_CTX = 32768;
 const DEFAULT_PREFILL = 512;
 
@@ -299,13 +309,12 @@ function applyExistingQuant(info: ProbeInfo, dir: string): void {
   }
   const layers = Array.isArray(data.layers) ? data.layers : [];
   if (layers.length === info.layers) {
-    info.attnQuants = layers.map((l: any) => String(l.attn ?? "fp16"));
-    info.ffnQuants = layers.map((l: any) => String(l.ffn ?? "fp16"));
+    info.attnQuants = layers.map((l: any) => normalizeQuant(l.attn));
+    info.ffnQuants = layers.map((l: any) => normalizeQuant(l.ffn));
   }
-  const embed = String(data.embed ?? "fp16");
-  const lmHead = String(data.lm_head ?? "fp16");
-  info.embed = (QUANT_VALUES.has(embed) ? embed : "fp16") as Quant;
-  info.lmHead = (QUANT_VALUES.has(lmHead) ? lmHead : "fp16") as Quant;
+  const combined = data["embed/lm_head"];
+  info.embed = normalizeQuant(combined ?? data.embed);
+  info.lmHead = normalizeQuant(combined ?? data.lm_head);
   info.prefillChunk = Number(data.prefill_chunk ?? DEFAULT_PREFILL) || DEFAULT_PREFILL;
   if (data.max_ctx) info.maxCtx = Number(data.max_ctx);
 }
@@ -483,7 +492,8 @@ function readPumiceMeta(target: string): {
   return withReader(target, (r) => {
     if (r.read(3).toString("ascii") !== "PUM") throw new Error("not a pumice file");
     r.u8();
-    r.u32();
+    const version = r.u32();
+    if (version !== 3) throw new Error(`unsupported pumice version ${version} (expected 3); re-export the model`);
     const nTensors = r.u64();
     const nKv = r.u64();
     const kvs = new Map<string, unknown>();

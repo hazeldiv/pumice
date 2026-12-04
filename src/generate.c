@@ -47,8 +47,24 @@ static void addOp(operation* ops, int* n, const char* shader, int layer, buffer*
 }
 
 static int pushBlock(int* push, int pc, QuantType q) {
-    if (quant_is_q4(q)) push[pc++] = quant_block(q);
+    if (quant_is_block(q)) push[pc++] = quant_block(q);
     return pc;
+}
+
+static int coopEligible(generator* g, QuantType q, int gemm, int m) {
+    return gemm && g->s.dev.coopMatrix && quant_is_block(q) && m >= 16;
+}
+
+static void addQuantAct(generator* g, operation* ops, int* n, buffer input, buffer gamma, buffer invRms, int applyRms, int m, int reduction) {
+    buffer bufs[5];
+    bufs[0] = input;
+    bufs[1] = applyRms ? gamma : input;
+    bufs[2] = applyRms ? invRms : input;
+    bufs[3] = g->st.a8;
+    bufs[4] = g->st.aScale;
+    int push[] = {m, reduction, ACT_QUANT_BLOCK, applyRms};
+    int bx = (reduction + ACT_QUANT_BLOCK - 1) / ACT_QUANT_BLOCK;
+    addOp(ops, n, "Quantize-Act.spv", -1, bufs, 5, push, 4, bx, m);
 }
 
 static void addGemvSplit(generator* g, operation* ops, int* n, int L, const tensor* wt, buffer input, buffer output, buffer residual, QuantType q) {
@@ -58,10 +74,7 @@ static void addGemvSplit(generator* g, operation* ops, int* n, int L, const tens
     bufs[b++] = input;
     bufs[b++] = wt->data;
     bufs[b++] = g->st.gemvPartial;
-    if (q != QUANT_FP16) {
-        bufs[b++] = wt->scale;
-        bufs[b++] = wt->zero;
-    }
+    if (quant_is_block(q)) bufs[b++] = wt->scale;
     int push[] = {1, d->K, wt->rows, 0};
     addOp(ops, n, model_shader("GEMV-SplitK", q), L, bufs, b, push, pushBlock(push, 3, q), d->K / 256, 4);
 
@@ -90,15 +103,20 @@ static void addGemmAdd(generator* g, operation* ops, int* n, int L, const tensor
         return;
     }
 
+    if (coopEligible(g, q, 1, m)) {
+        addQuantAct(g, ops, n, input, input, input, 0, m, wt->rows);
+        buffer cbufs[6] = {g->st.a8, g->st.aScale, wt->data, wt->scale, residual, output};
+        int cpush[] = {m, wt->cols, wt->rows, quant_block(q)};
+        addOp(ops, n, model_shader("CoopMat-GEMM-ADD2", q), L, cbufs, 6, cpush, 4, wt->cols / 16, (m + 15) / 16);
+        return;
+    }
+
     buffer bufs[6];
     int b = 0;
     bufs[b++] = input;
     bufs[b++] = wt->data;
     bufs[b++] = output;
-    if (q != QUANT_FP16) {
-        bufs[b++] = wt->scale;
-        bufs[b++] = wt->zero;
-    }
+    if (quant_is_block(q)) bufs[b++] = wt->scale;
     bufs[b++] = residual;
     int k = (input.buffer == g->st.act.buffer) ? d->ffnN : wt->rows;
     int tn = quant_is_q4(q) ? 64 : 32;
@@ -118,10 +136,7 @@ static void addLinearProj(generator* g, operation* ops, int* n, int L, int gemm,
         bufs[b++] = input;
         bufs[b++] = w->gammaIn[L];
         bufs[b++] = w->proj[L].data;
-        if (q != QUANT_FP16) {
-            bufs[b++] = w->proj[L].scale;
-            bufs[b++] = w->proj[L].zero;
-        }
+        if (quant_is_block(q)) bufs[b++] = w->proj[L].scale;
         bufs[b++] = st->linprojPartial;
         int push[] = {m, d->projN, d->K, 0};
         addOp(ops, n, model_shader("RmsNorm-LinearProj-SplitK", q), L, bufs, b, push, pushBlock(push, 3, q),
@@ -152,10 +167,7 @@ static void addLinearProj(generator* g, operation* ops, int* n, int L, int gemm,
     bufs[b++] = st->zProj;
     bufs[b++] = st->aProj;
     bufs[b++] = st->bProj;
-    if (q != QUANT_FP16) {
-        bufs[b++] = w->proj[L].scale;
-        bufs[b++] = w->proj[L].zero;
-    }
+    if (quant_is_block(q)) bufs[b++] = w->proj[L].scale;
     bufs[b++] = st->invRms;
     int push[] = {m, d->projN, d->K, d->projKOff, d->projVOff, d->projZOff, d->projAOff, d->projBOff, 0};
     int pushP[] = {d->K};
@@ -163,8 +175,17 @@ static void addLinearProj(generator* g, operation* ops, int* n, int L, int gemm,
     proBufs[0] = input;
     proBufs[1] = st->invRms;
     addOp(ops, n, "RmsNorm-Prologue.spv", L, proBufs, 2, pushP, 1, m, 1);
-    addOp(ops, n, model_shader("RmsNorm-LinearProj-GEMM2", q), L, bufs, b, push, pushBlock(push, 8, q),
-          d->projN / 32, (m + 15) / 16);
+    if (coopEligible(g, q, 1, m)) {
+        addQuantAct(g, ops, n, input, w->gammaIn[L], st->invRms, 1, m, d->K);
+        buffer cbufs[10] = {st->a8, st->aScale, w->proj[L].data, w->proj[L].scale,
+                            st->qProj, st->kProj, st->vProj, st->zProj, st->aProj, st->bProj};
+        int cpush[] = {m, d->projN, d->K, quant_block(q), d->projKOff, d->projVOff, d->projZOff, d->projAOff, d->projBOff};
+        addOp(ops, n, model_shader("CoopMat-RmsNorm-LinearProj-GEMM2", q), L, cbufs, 10, cpush, 9,
+              d->projN / 16, (m + 15) / 16);
+    } else {
+        addOp(ops, n, model_shader("RmsNorm-LinearProj-GEMM2", q), L, bufs, b, push, pushBlock(push, 8, q),
+              d->projN / 32, (m + 15) / 16);
+    }
 }
 
 static void buildFfn(generator* g, operation* ops, int* n, int L, int gemm, int m) {
@@ -181,11 +202,9 @@ static void buildFfn(generator* g, operation* ops, int* n, int L, int gemm, int 
         upBufs[b++] = w->gate[L].data;
         upBufs[b++] = w->up[L].data;
         upBufs[b++] = st->ffnPartial;
-        if (f != QUANT_FP16) {
+        if (quant_is_block(f)) {
             upBufs[b++] = w->gate[L].scale;
-            upBufs[b++] = w->gate[L].zero;
             upBufs[b++] = w->up[L].scale;
-            upBufs[b++] = w->up[L].zero;
         }
         int push[] = {m, d->ffnN, d->K, d->ffnN, 0};
         addOp(ops, n, model_shader("RmsNorm-up-ffn-SplitK", f), L, upBufs, b, push, pushBlock(push, 4, f),
@@ -196,10 +215,7 @@ static void buildFfn(generator* g, operation* ops, int* n, int L, int gemm, int 
         dBufs[bd++] = st->ffnPartial;
         dBufs[bd++] = w->down[L].data;
         dBufs[bd++] = st->gemvPartial;
-        if (f != QUANT_FP16) {
-            dBufs[bd++] = w->down[L].scale;
-            dBufs[bd++] = w->down[L].zero;
-        }
+        if (quant_is_block(f)) dBufs[bd++] = w->down[L].scale;
         int pushD[] = {m, d->K, d->ffnN, 0};
         addOp(ops, n, model_shader("FFN-Down-SplitK", f), L, dBufs, bd, pushD, pushBlock(pushD, 3, f),
               d->K / 256, 4);
@@ -236,13 +252,20 @@ static void buildFfn(generator* g, operation* ops, int* n, int L, int gemm, int 
         flatBufs[bf2++] = st->gAct;
         flatBufs[bf2++] = st->uAct;
         flatBufs[bf2++] = w->gate[L].scale;
-        flatBufs[bf2++] = w->gate[L].zero;
         flatBufs[bf2++] = w->up[L].scale;
-        flatBufs[bf2++] = w->up[L].zero;
         flatBufs[bf2++] = st->invRms;
-        int pushF[] = {m, d->ffnN, d->K, d->ffnN, 0};
-        addOp(ops, n, model_shader("RmsNorm-swiglu-flat-GEMM2", f), L, flatBufs, bf2, pushF, pushBlock(pushF, 4, f),
-              (d->ffnN * 2) / 32, (m + 15) / 16);
+        if (coopEligible(g, f, 1, m)) {
+            addQuantAct(g, ops, n, st->h, w->gammaF[L], st->invRms, 1, m, d->K);
+            buffer cbufs[8] = {st->a8, st->aScale, w->gate[L].data, w->gate[L].scale,
+                               w->up[L].data, w->up[L].scale, st->gAct, st->uAct};
+            int cpush[] = {m, d->ffnN, d->K, quant_block(f), d->ffnN};
+            addOp(ops, n, model_shader("CoopMat-RmsNorm-swiglu-flat-GEMM2", f), L, cbufs, 8, cpush, 5,
+                  (d->ffnN * 2) / 16, (m + 15) / 16);
+        } else {
+            int pushF[] = {m, d->ffnN, d->K, d->ffnN, 0};
+            addOp(ops, n, model_shader("RmsNorm-swiglu-flat-GEMM2", f), L, flatBufs, bf2, pushF, pushBlock(pushF, 4, f),
+                  (d->ffnN * 2) / 32, (m + 15) / 16);
+        }
 
         buffer cmbBufs[3];
         cmbBufs[0] = st->gAct;
@@ -273,16 +296,21 @@ static void buildAttention(generator* g, operation* ops, int* n, int L, int gemm
         qkvGBufs[bq2++] = st->h;
         qkvGBufs[bq2++] = w->gammaIn[L];
         qkvGBufs[bq2++] = w->proj[L].data;
-        if (q != QUANT_FP16) {
-            qkvGBufs[bq2++] = w->proj[L].scale;
-            qkvGBufs[bq2++] = w->proj[L].zero;
-        }
+        if (quant_is_block(q)) qkvGBufs[bq2++] = w->proj[L].scale;
         qkvGBufs[bq2++] = st->qkvRaw;
         qkvGBufs[bq2++] = st->invRms;
-        int tnQkv = quant_is_q4(q) ? 64 : 32;
-        int pushQ[] = {m, d->qkvN, d->K, 0};
-        addOp(ops, n, model_shader("RmsNorm-QKV-GEMM2", q), L, qkvGBufs, bq2, pushQ, pushBlock(pushQ, 3, q),
-              d->qkvN / tnQkv, (m + 15) / 16);
+        if (coopEligible(g, q, 1, m)) {
+            addQuantAct(g, ops, n, st->h, w->gammaIn[L], st->invRms, 1, m, d->K);
+            buffer cbufs[5] = {st->a8, st->aScale, w->proj[L].data, w->proj[L].scale, st->qkvRaw};
+            int cpush[] = {m, d->qkvN, d->K, quant_block(q)};
+            addOp(ops, n, model_shader("CoopMat-RmsNorm-QKV-GEMM2", q), L, cbufs, 5, cpush, 4,
+                  d->qkvN / 16, (m + 15) / 16);
+        } else {
+            int tnQkv = quant_is_q4(q) ? 64 : 32;
+            int pushQ[] = {m, d->qkvN, d->K, 0};
+            addOp(ops, n, model_shader("RmsNorm-QKV-GEMM2", q), L, qkvGBufs, bq2, pushQ, pushBlock(pushQ, 3, q),
+                  d->qkvN / tnQkv, (m + 15) / 16);
+        }
 
         buffer ropeGBufs[13];
         int brg = 0;
@@ -348,10 +376,7 @@ static void buildAttention(generator* g, operation* ops, int* n, int L, int gemm
         splitBufs[bs++] = st->h;
         splitBufs[bs++] = w->gammaIn[L];
         splitBufs[bs++] = w->proj[L].data;
-        if (q != QUANT_FP16) {
-            splitBufs[bs++] = w->proj[L].scale;
-            splitBufs[bs++] = w->proj[L].zero;
-        }
+        if (quant_is_block(q)) splitBufs[bs++] = w->proj[L].scale;
         splitBufs[bs++] = st->qkvPartial;
         int push[] = {1, d->qkvN, d->K, 0};
         addOp(ops, n, model_shader("RmsNorm-QKV-SplitK", q), L, splitBufs, bs, push, pushBlock(push, 3, q),
@@ -475,32 +500,28 @@ static void buildMoe(generator* g, operation* ops, int* n, int L, int m) {
     int pushR[] = {m, d->experts, d->K, slots};
     addOp(ops, n, "Router-TopK.spv", L, rtBufs, 8, pushR, 4, m, 1);
 
-    buffer guBufs[9];
+    buffer guBufs[7];
     guBufs[0] = st->moeXn;
     guBufs[1] = st->moeIds;
     guBufs[2] = w->guPool[L].vramData;
     guBufs[3] = w->guPool[L].vramScale;
-    guBufs[4] = w->guPool[L].vramZero;
-    guBufs[5] = st->moeH;
-    guBufs[6] = w->guPool[L].ramData;
-    guBufs[7] = w->guPool[L].ramScale;
-    guBufs[8] = w->guPool[L].ramZero;
+    guBufs[4] = st->moeH;
+    guBufs[5] = w->guPool[L].ramData;
+    guBufs[6] = w->guPool[L].ramScale;
     int pushG[] = {d->K, d->moeI, slots, w->guPool[L].vramExperts, w->guPool[L].expertCount, 0};
-    addOp(ops, n, "Expert-Swiglu-Q4.spv", L, guBufs, 9, pushG, pushBlock(pushG, 5, eq),
+    addOp(ops, n, "Expert-Swiglu-Q4.spv", L, guBufs, 7, pushG, pushBlock(pushG, 5, eq),
           d->moeI / 256, m * slots);
 
-    buffer dnBufs[9];
+    buffer dnBufs[7];
     dnBufs[0] = st->moeH;
     dnBufs[1] = st->moeIds;
     dnBufs[2] = w->dnPool[L].vramData;
     dnBufs[3] = w->dnPool[L].vramScale;
-    dnBufs[4] = w->dnPool[L].vramZero;
-    dnBufs[5] = st->moeP;
-    dnBufs[6] = w->dnPool[L].ramData;
-    dnBufs[7] = w->dnPool[L].ramScale;
-    dnBufs[8] = w->dnPool[L].ramZero;
+    dnBufs[4] = st->moeP;
+    dnBufs[5] = w->dnPool[L].ramData;
+    dnBufs[6] = w->dnPool[L].ramScale;
     int pushD[] = {d->moeI, d->K, slots, w->dnPool[L].vramExperts, w->dnPool[L].expertCount, 0};
-    addOp(ops, n, "Expert-Down-Q4.spv", L, dnBufs, 9, pushD, pushBlock(pushD, 5, eq),
+    addOp(ops, n, "Expert-Down-Q4.spv", L, dnBufs, 7, pushD, pushBlock(pushD, 5, eq),
           d->K / 256, m * slots);
 
     buffer cbBufs[5];
@@ -574,7 +595,6 @@ static void addDecodeEmbedLinearProj(generator* g, operation* ops, int* n) {
     bufs[b++] = w->gammaIn[0];
     bufs[b++] = w->proj[0].data;
     bufs[b++] = w->proj[0].scale;
-    bufs[b++] = w->proj[0].zero;
     bufs[b++] = st->linprojPartial;
     int push[] = {1, d->projN, d->K, 0};
     addOp(ops, n, model_shader("RmsNorm-LinearProj-SplitK", q), 0, bufs, b, push, pushBlock(push, 3, q),

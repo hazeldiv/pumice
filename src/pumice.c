@@ -229,10 +229,9 @@ void* pumice_tensor_read(const pumice* h, const pumice_tensor* t, int64_t* outBy
 
 static int64_t quant_bytes(QuantType q, int rows, int cols) {
     if (q == QUANT_FP16) return (int64_t)rows * cols * 2;
-    int64_t scaleCount = quant_scale_count(q, rows, cols);
-    int64_t scaleBytes = (int64_t)quant_scale_bytes(q) * scaleCount;
-    if (q == QUANT_INT8) return (int64_t)rows * cols + 2 * scaleBytes;
-    return (int64_t)rows * cols / 2 + 2 * scaleBytes;
+    int64_t scaleBytes = (int64_t)quant_scale_bytes(q) * quant_scale_count(q, rows, cols);
+    if (quant_is_q8(q)) return (int64_t)rows * cols + scaleBytes;
+    return (int64_t)rows * cols / 2 + scaleBytes;
 }
 
 static int64_t pumice_vram_bytes(const model_config* spec) {
