@@ -22,7 +22,7 @@ const DEFAULT_FORM: ModelForm = {
   kvStoreDir: "kvstore",
   prune: false,
   exportModel: true,
-  exportDir: "exported",
+  exportDir: "model",
 };
 
 const DEFAULT_SAMPLING: SamplingState = {

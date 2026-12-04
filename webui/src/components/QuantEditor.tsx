@@ -9,6 +9,12 @@ interface Props {
   onChange: (layers: LayerRow[]) => void;
 }
 
+function commonQuant(layers: LayerRow[], field: "attn" | "ffn"): Quant | "custom" {
+  if (!layers.length) return "custom";
+  const first = layers[0][field];
+  return layers.every((row) => row[field] === first) ? first : "custom";
+}
+
 export function QuantEditor({ layers, locked, onChange }: Props) {
   const setAll = (field: "attn" | "ffn", value: Quant) => {
     onChange(layers.map((row) => ({ ...row, [field]: value })));
@@ -23,14 +29,14 @@ export function QuantEditor({ layers, locked, onChange }: Props) {
       <div className="quant-presets">
         <label>
           Set all attn
-          <select value="custom" disabled={locked}
+          <select value={commonQuant(layers, "attn")} disabled={locked}
             onChange={(e) => e.target.value !== "custom" && setAll("attn", e.target.value as Quant)}>
             {PRESETS.map((q) => <option key={q} value={q}>{q === "custom" ? "custom" : q.toUpperCase()}</option>)}
           </select>
         </label>
         <label>
           Set all ffn
-          <select value="custom" disabled={locked}
+          <select value={commonQuant(layers, "ffn")} disabled={locked}
             onChange={(e) => e.target.value !== "custom" && setAll("ffn", e.target.value as Quant)}>
             {PRESETS.map((q) => <option key={q} value={q}>{q === "custom" ? "custom" : q.toUpperCase()}</option>)}
           </select>
