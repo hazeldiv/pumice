@@ -1,0 +1,57 @@
+#version 450
+#define HD 128
+#define ROT 64
+#define HALF 32
+
+layout(local_size_x = HD, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint baseG; uint usePos; } p;
+
+layout(set = 0, binding = 0) readonly buffer KRaw { float kraw[]; };
+layout(set = 0, binding = 1) readonly buffer G { float gnorm[]; };
+layout(set = 0, binding = 2) readonly buffer Theta { float theta[]; };
+layout(set = 0, binding = 3) writeonly buffer KCache { float kc[]; };
+layout(set = 0, binding = 4) readonly buffer Pos { uint position[]; };
+
+shared float red[HD];
+
+void main() {
+    uint x = gl_WorkGroupID.x;
+    uint g;
+    if (p.usePos != 0u) {
+        if (x > 0u) return;
+        uint pos = position[0];
+        if ((pos & 3u) != 3u) return;
+        g = pos >> 2;
+    } else {
+        g = p.baseG + x;
+    }
+    uint d = gl_LocalInvocationID.x;
+    uint t0 = g * 4u;
+    float s = kraw[(t0 + 0u) * HD + d] + kraw[(t0 + 1u) * HD + d] +
+              kraw[(t0 + 2u) * HD + d] + kraw[(t0 + 3u) * HD + d];
+    float mean = s * 0.25;
+    red[d] = mean * mean;
+    barrier();
+    for (uint st = HD / 2u; st > 0u; st >>= 1u) {
+        if (d < st) red[d] += red[d + st];
+        barrier();
+    }
+    float inv = inversesqrt(red[0] / float(HD) + 1e-6);
+    float nv = mean * inv * gnorm[d];
+    barrier();
+    red[d] = nv;
+    barrier();
+
+    uint pos = g * 4u;
+    float rv = nv;
+    if (d < ROT) {
+        float ang = float(pos) * theta[d & (HALF - 1u)];
+        float ca = cos(ang);
+        float sa = sin(ang);
+        if (d < HALF) rv = red[d] * ca - red[d + HALF] * sa;
+        else rv = red[d - HALF] * sa + red[d] * ca;
+    }
+    kc[g * HD + d] = rv;
+}
+

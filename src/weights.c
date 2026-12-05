@@ -96,6 +96,7 @@ static buffer* g_wbufs[MAX_WEIGHT_BUFS];
 static int g_wbufsCount = 0;
 static buffer* g_wbufSmall[MAX_WEIGHT_BUFS];
 static int g_wbufSmallCount = 0;
+static int64_t g_wbufStagingBytes = 0;
 
 static void weightFlush(void) {
     if (g_wbufsCount + g_wbufSmallCount == 0) return;
@@ -108,20 +109,23 @@ static void weightFlush(void) {
     for (int i = 0; i < g_wbufSmallCount; i++) releaseStaging(g_wbufSession.dev.device, g_wbufSmall[i]);
     g_wbufsCount = 0;
     g_wbufSmallCount = 0;
+    g_wbufStagingBytes = 0;
 }
 
 static void registerWeightBuffer(buffer* b) {
     if (g_wbufsCount < MAX_WEIGHT_BUFS) {
         g_wbufs[g_wbufsCount++] = b;
+        if (b->stagingBuffer != VK_NULL_HANDLE) g_wbufStagingBytes += b->size;
     }
-    if (g_wbufsCount + g_wbufSmallCount >= WEIGHT_FLUSH_BATCH) weightFlush();
+    if (g_wbufsCount + g_wbufSmallCount >= WEIGHT_FLUSH_BATCH || g_wbufStagingBytes >= (int64_t)768 * 1024 * 1024) weightFlush();
 }
 
 static void registerWeightBufferSmall(buffer* b) {
     if (g_wbufSmallCount < MAX_WEIGHT_BUFS) {
         g_wbufSmall[g_wbufSmallCount++] = b;
+        if (b->stagingBuffer != VK_NULL_HANDLE) g_wbufStagingBytes += b->size;
     }
-    if (g_wbufsCount + g_wbufSmallCount >= WEIGHT_FLUSH_BATCH) weightFlush();
+    if (g_wbufsCount + g_wbufSmallCount >= WEIGHT_FLUSH_BATCH || g_wbufStagingBytes >= (int64_t)768 * 1024 * 1024) weightFlush();
 }
 
 static cachedTensor* cacheFind(const char* name, QuantType q) {
@@ -358,6 +362,76 @@ static void shardSourceClose(void) {
     g_shardState = 0;
 }
 
+static gguf g_q4;
+static int g_q4open = 0;
+
+static const gguf_tensor* q4req(const char* name) {
+    const gguf_tensor* t = gguf_find(&g_q4, name);
+    if (t == NULL) {
+        char msg[320];
+        snprintf(msg, sizeof(msg), "qwen4 missing tensor %s", name);
+        fatal(msg);
+    }
+    return t;
+}
+
+static float* q4mat(const char* name, int inDim, int outDim) {
+    const gguf_tensor* t = q4req(name);
+    int64_t n = 0;
+    float* src = gguf_tensor_load_f32(&g_q4, t, &n);
+    if (src == NULL || n != (int64_t)inDim * outDim) {
+        free(src);
+        char msg[320];
+        snprintf(msg, sizeof(msg), "qwen4 matrix size mismatch %s", name);
+        fatal(msg);
+    }
+    float* eng = (float*)malloc(sizeof(float) * (size_t)inDim * outDim);
+    for (int o = 0; o < outDim; o++) {
+        for (int i = 0; i < inDim; i++) eng[(size_t)i * outDim + o] = src[(size_t)o * inDim + i];
+    }
+    free(src);
+    return eng;
+}
+
+static float* q4vec(const char* name, int len) {
+    const gguf_tensor* t = q4req(name);
+    int64_t n = 0;
+    float* v = gguf_tensor_load_f32(&g_q4, t, &n);
+    if (v == NULL || n != len) {
+        free(v);
+        char msg[320];
+        snprintf(msg, sizeof(msg), "qwen4 vector size mismatch %s", name);
+        fatal(msg);
+    }
+    return v;
+}
+
+static float* q4DeltaProj(int L, const model_dims* d) {
+    char gate[128], ba[128];
+    snprintf(gate, sizeof(gate), "blk.%d.attn_qkv_gate.weight", L);
+    snprintf(ba, sizeof(ba), "blk.%d.ssm_beta_alpha.weight", L);
+    int qkvGate = 2 * d->nQk * d->dim + 2 * d->nV * d->dim;
+    float* g = q4mat(gate, d->K, qkvGate);
+    float* b = q4mat(ba, d->K, 2 * d->nV);
+    float* eng = (float*)malloc(sizeof(float) * (size_t)d->K * d->projN);
+    for (int k = 0; k < d->K; k++) {
+        float* row = eng + (size_t)k * d->projN;
+        memcpy(row, g + (size_t)k * qkvGate, sizeof(float) * (size_t)qkvGate);
+        for (int v = 0; v < d->nV; v++) row[d->projAOff + v] = b[(size_t)k * 2 * d->nV + d->nV + v];
+        for (int v = 0; v < d->nV; v++) row[d->projBOff + v] = b[(size_t)k * 2 * d->nV + v];
+    }
+    free(g);
+    free(b);
+    if (getenv("PUMICE_Q4_NOPERM") == NULL) {
+        int vGroup = d->nQk > 0 ? d->nV / d->nQk : 1;
+        permuteValueHeadColumns(eng, d->K, d->projN, d->projVOff, d->dim, d->nQk, vGroup);
+        permuteValueHeadColumns(eng, d->K, d->projN, d->projZOff, d->dim, d->nQk, vGroup);
+        permuteValueHeadColumns(eng, d->K, d->projN, d->projAOff, 1, d->nQk, vGroup);
+        permuteValueHeadColumns(eng, d->K, d->projN, d->projBOff, 1, d->nQk, vGroup);
+    }
+    return eng;
+}
+
 static float* pumiceReadVec(const char* name, int64_t* outLen) {
     const pumice_tensor* t = pumice_tensor_find(&g_pumice, name);
     if (t == NULL) fatal("pumice missing vector");
@@ -398,6 +472,98 @@ static buffer loadVecBuffer(session s, const char* hfName, int len, const char* 
     countBuffer(label, layer, b);
     free(v);
     return b;
+}
+
+static buffer loadQ4VecEx(session s, const char* ggufName, int len, const char* label, int layer, int addOne, int logNeg, int permGroup, int nQk) {
+    char cacheName[80];
+    snprintf(cacheName, sizeof(cacheName), "vec_%s_%d", label, layer);
+    float* v = NULL;
+    if (g_pumiceOpen) {
+        int64_t n = 0;
+        v = pumiceReadVec(cacheName, &n);
+        if (n != len) fatal("pumice vector length mismatch");
+    } else {
+        v = q4vec(ggufName, len);
+        if (addOne) {
+            for (int i = 0; i < len; i++) v[i] += 1.0f;
+        }
+        if (logNeg) {
+            for (int i = 0; i < len; i++) v[i] = logf(-v[i]);
+        }
+        if (permGroup > 1) permuteValueHeads(v, 1, nQk, permGroup);
+        if (g_pumiceWriter != NULL) {
+            int64_t dims[1] = {len};
+            pumice_writer_tensor(g_pumiceWriter, cacheName, PUMICE_T_F32, v, (int64_t)sizeof(float) * len, dims, 1);
+        }
+    }
+    buffer b = createBufferNamed(s.dev.device, s.dev.physicalDevice, v, sizeof(float) * len, MEMORY_VRAM, label);
+    countBuffer(label, layer, b);
+    free(v);
+    return b;
+}
+
+static buffer loadQ4Vec(session s, const char* ggufName, int len, const char* label, int layer, int addOne) {
+    return loadQ4VecEx(s, ggufName, len, label, layer, addOne, 0, 0, 1);
+}
+
+static buffer loadQ4Conv(session s, const char* ggufName, int layer, const model_dims* d) {
+    int taps = d->convHist + 1;
+    int len = taps * d->zqkvN;
+    char cacheName[80];
+    snprintf(cacheName, sizeof(cacheName), "conv_%d", layer);
+    float* v = NULL;
+    if (g_pumiceOpen) {
+        int64_t n = 0;
+        v = pumiceReadVec(cacheName, &n);
+        if (n != len) fatal("pumice conv length mismatch");
+    } else {
+        v = q4vec(ggufName, len);
+        if (getenv("PUMICE_Q4_NOPERM") == NULL) {
+            int vGroup = d->nQk > 0 ? d->nV / d->nQk : 1;
+            permuteValueHeads(v + (size_t)(2 * d->nQk) * (size_t)d->dim * (size_t)taps,
+                              (int64_t)d->dim * taps, d->nQk, vGroup);
+        }
+        if (g_pumiceWriter != NULL) {
+            int64_t dims[1] = {len};
+            pumice_writer_tensor(g_pumiceWriter, cacheName, PUMICE_T_F32, v, (int64_t)sizeof(float) * len, dims, 1);
+        }
+    }
+    buffer b = createBufferNamed(s.dev.device, s.dev.physicalDevice, v, sizeof(float) * len, MEMORY_VRAM, "conv");
+    countBuffer("conv", layer, b);
+    free(v);
+    return b;
+}
+
+static float* q4AttnProj(int L, const model_dims* d) {
+    char qn[128], kn[128], vn[128];
+    snprintf(qn, sizeof(qn), "blk.%d.attn_q.weight", L);
+    snprintf(kn, sizeof(kn), "blk.%d.attn_k.weight", L);
+    snprintf(vn, sizeof(vn), "blk.%d.attn_v.weight", L);
+    int hd = d->headDim;
+    int qCols = 2 * d->heads * hd;
+    int kvCols = d->kvHeads * hd;
+    float* qg = q4mat(qn, d->K, qCols);
+    float* k = q4mat(kn, d->K, kvCols);
+    float* v = q4mat(vn, d->K, kvCols);
+    float* eng = (float*)malloc(sizeof(float) * (size_t)d->K * d->qkvN);
+    for (int r = 0; r < d->K; r++) {
+        float* dst = eng + (size_t)r * d->qkvN;
+        const float* qrow = qg + (size_t)r * qCols;
+        for (int c = 0; c < d->qOff; c++) {
+            int head = c / hd, dim = c % hd;
+            dst[c] = qrow[head * (2 * hd) + dim];
+        }
+        for (int c = 0; c < d->qOff; c++) {
+            int head = c / hd, dim = c % hd;
+            dst[d->gOff + c] = qrow[head * (2 * hd) + hd + dim];
+        }
+        memcpy(dst + d->kOff, k + (size_t)r * kvCols, sizeof(float) * kvCols);
+        memcpy(dst + d->vOff, v + (size_t)r * kvCols, sizeof(float) * kvCols);
+    }
+    free(qg);
+    free(k);
+    free(v);
+    return eng;
 }
 
 static float* buildEngineMatrix(const safetensors* sf, const char** hfNames, int hfCount, int engineRows, int* outCols) {
@@ -675,10 +841,17 @@ static cachedTensor* expertPoolAcquire(const char* cacheName, QuantType q, int r
 }
 
 static void readBf16Row(const safetensors* sf, const sa_tensor* t, int64_t row, int64_t count, float* dst) {
-    FILE* f = sf->files[t->fileIndex];
-    _fseeki64(f, t->offset + row * count * 2, SEEK_SET);
+    FILE* f = fopen(sf->paths[t->fileIndex], "rb");
+    if (f == NULL) fatal("expert shard open error");
+    int64_t pos = t->offset + row * count * 2;
     uint16_t* raw = (uint16_t*)malloc((size_t)count * 2);
-    if (fread(raw, 2, (size_t)count, f) != (size_t)count) fatal("expert read error");
+    if (raw == NULL || _fseeki64(f, pos, SEEK_SET) != 0 ||
+        fread(raw, 2, (size_t)count, f) != (size_t)count) {
+        fclose(f);
+        free(raw);
+        fatal("expert read error");
+    }
+    fclose(f);
     for (int64_t i = 0; i < count; i++) dst[i] = bf16_to_float(raw[i]);
     free(raw);
 }
@@ -858,6 +1031,134 @@ static void exportTokenizer(pumice_writer* w, const model_config* spec, const ch
     gguf_close(&g);
 }
 
+typedef struct {
+    FILE* f;
+} engram_copy_ctx;
+
+static void engramCopyFill(void* vctx, uint8_t* dst, int64_t offset, int64_t len) {
+    engram_copy_ctx* c = (engram_copy_ctx*)vctx;
+    _fseeki64(c->f, offset, SEEK_SET);
+    if (fread(dst, 1, (size_t)len, c->f) != (size_t)len) {
+        memset(dst, 0, (size_t)len);
+    }
+}
+
+void exportEngramTable(pumice_writer* w, gguf* g, const model_dims* d, QuantType q) {
+    const gguf_tensor* t = gguf_find(g, "per_layer_token_embd.weight");
+    if (t == NULL || t->nDims != 2) fatal("qwen4 missing engram table");
+    int dim = (int)t->dims[0];
+    int64_t rows = t->dims[1];
+    if (dim != d->pleHeadDim || rows != d->ngramRows) fatal("qwen4 engram shape mismatch");
+    int block = quant_block(q);
+    if (block < 1) block = 256;
+    int blocksPerRow = (dim + block - 1) / block;
+    int rowBytes = quant_is_q8(q) ? dim : dim / 2;
+    int64_t idx = t - g->tensors;
+    int shard = g->shardOf[idx];
+    FILE* src = fopen(g->shards[shard], "rb");
+    if (src == NULL) fatal("cannot open engram shard");
+    int64_t srcOffset = g->shardDataStart[shard] + t->offset;
+
+    FILE* tmp = tmpfile();
+    if (tmp == NULL) fatal("cannot create engram temp file");
+    uint16_t* scales = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)rows * blocksPerRow);
+    if (scales == NULL) fatal("out of host memory: engram scales");
+
+    const int chunkRows = 4096;
+    float* buf = (float*)malloc(sizeof(float) * (size_t)chunkRows * dim);
+    uint8_t* outRow = (uint8_t*)malloc((size_t)rowBytes);
+    if (buf == NULL || outRow == NULL) fatal("out of host memory: engram buffer");
+    int64_t done = 0;
+    while (done < rows) {
+        int cr = (rows - done) < chunkRows ? (int)(rows - done) : chunkRows;
+        _fseeki64(src, srcOffset + done * dim * 2, SEEK_SET);
+        uint16_t* raw = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)cr * dim);
+        if (raw == NULL || fread(raw, 2, (size_t)cr * dim, src) != (size_t)cr * dim) fatal("engram read error");
+        for (int r = 0; r < cr; r++) {
+            for (int dd = 0; dd < dim; dd++) buf[(size_t)r * dim + dd] = bf16_to_float(raw[(size_t)r * dim + dd]);
+        }
+        free(raw);
+        for (int r = 0; r < cr; r++) {
+            int64_t gr = done + r;
+            memset(outRow, 0, (size_t)rowBytes);
+            for (int b = 0; b < blocksPerRow; b++) {
+                int k0 = b * block;
+                int k1 = k0 + block;
+                if (k1 > dim) k1 = dim;
+                float mx = 0.0f;
+                for (int k = k0; k < k1; k++) {
+                    float av = fabsf(buf[(size_t)r * dim + k]);
+                    if (av > mx) mx = av;
+                }
+                float sc = mx > 0.0f ? mx / (quant_is_q8(q) ? 127.0f : 7.0f) : 1.0f;
+                scales[(size_t)gr * blocksPerRow + b] = float_to_fp16(sc);
+                float inv = 1.0f / sc;
+                for (int k = k0; k < k1; k++) {
+                    int v = (int)lrintf(buf[(size_t)r * dim + k] * inv);
+                    if (quant_is_q8(q)) {
+                        if (v > 127) v = 127;
+                        if (v < -127) v = -127;
+                        outRow[k] = (uint8_t)(int8_t)v;
+                    } else {
+                        if (v > 7) v = 7;
+                        if (v < -7) v = -7;
+                        int bi = k / 2;
+                        if (k & 1) outRow[bi] |= (uint8_t)((uint8_t)v & 0x0F);
+                        else outRow[bi] |= (uint8_t)(((uint8_t)v & 0x0F) << 4);
+                    }
+                }
+            }
+            fwrite(outRow, 1, (size_t)rowBytes, tmp);
+        }
+        done += cr;
+    }
+    free(buf);
+    free(outRow);
+    fclose(src);
+
+    int64_t dataDims[2] = {rows, dim};
+    int dataType = quant_is_q8(q) ? PUMICE_T_INT8 : PUMICE_T_INT4;
+    engram_copy_ctx ctx = {tmp};
+    pumice_writer_tensor_stream(w, "engram", dataType, dataDims, 2, rows * rowBytes, engramCopyFill, &ctx);
+
+    int64_t scaleCount = rows * blocksPerRow;
+    int64_t scaleDims[1] = {scaleCount};
+    pumice_writer_tensor(w, "engram.scale", PUMICE_T_FP16, scales, scaleCount * 2, scaleDims, 1);
+    fclose(tmp);
+    free(scales);
+}
+
+int engramReadRows(engram_table* t, const int64_t* rows, int count, float* out) {
+    if (t->f == NULL) return 0;
+    int dim = t->dim;
+    int block = t->block;
+    int blocksPerRow = (dim + block - 1) / block;
+    uint8_t rowBuf[1024];
+    uint16_t scaleBuf[64];
+    if (t->rowBytes > (int64_t)sizeof(rowBuf) || blocksPerRow > (int)sizeof(scaleBuf) / 2) return 0;
+    for (int c = 0; c < count; c++) {
+        int64_t r = rows[c];
+        _fseeki64(t->f, t->dataOffset + r * t->rowBytes, SEEK_SET);
+        if (fread(rowBuf, 1, (size_t)t->rowBytes, t->f) != (size_t)t->rowBytes) return 0;
+        _fseeki64(t->f, t->scaleOffset + r * t->scaleBytes, SEEK_SET);
+        if (fread(scaleBuf, 2, (size_t)blocksPerRow, t->f) != (size_t)blocksPerRow) return 0;
+        for (int k = 0; k < dim; k++) {
+            float s = fp16_to_float(scaleBuf[k / block]);
+            float v;
+            if (quant_is_q8(t->q)) {
+                v = (float)(int8_t)rowBuf[k];
+            } else {
+                uint8_t b = rowBuf[k / 2];
+                int nib = (k & 1) ? (b & 0x0F) : ((b >> 4) & 0x0F);
+                int qv = nib < 8 ? nib : nib - 16;
+                v = (float)qv;
+            }
+            out[(size_t)c * dim + k] = v * s;
+        }
+    }
+    return 1;
+}
+
 model_weights createWeights(session s, const model_config* spec, const char* weightDir, int verbose) {
     model_weights w = {0};
     const model_dims* d = &spec->dims;
@@ -880,6 +1181,22 @@ model_weights createWeights(session s, const model_config* spec, const char* wei
         if (pumice_open(&g_pumice, pumicePath) != 0) fatal("cannot open pumice");
         g_pumiceOpen = 1;
         fprintf(stderr, "weights: loading from %s\n", pumicePath);
+        if (d->arch == ARCH_QWEN4 && d->hasEngram) {
+            const pumice_tensor* te = pumice_tensor_find(&g_pumice, "engram");
+            const pumice_tensor* ts = pumice_tensor_find(&g_pumice, "engram.scale");
+            if (te != NULL && ts != NULL) {
+                w.engram.f = fopen(pumicePath, "rb");
+                w.engram.dataOffset = g_pumice.dataOffset + te->offset;
+                w.engram.dim = d->pleHeadDim;
+                w.engram.q = spec->engramQ;
+                w.engram.block = quant_block(spec->engramQ);
+                if (w.engram.block < 1) w.engram.block = 256;
+                w.engram.rowBytes = quant_is_q8(spec->engramQ) ? d->pleHeadDim : d->pleHeadDim / 2;
+                int blocksPerRow = (d->pleHeadDim + w.engram.block - 1) / w.engram.block;
+                w.engram.scaleBytes = 2 * blocksPerRow;
+                w.engram.scaleOffset = g_pumice.dataOffset + ts->offset;
+            }
+        }
     } else if (g_export) {
         pumice_model_path(spec, weightDir, pumicePath, sizeof(pumicePath));
         g_pumiceWriter = pumice_writer_open(pumicePath);
@@ -896,6 +1213,13 @@ model_weights createWeights(session s, const model_config* spec, const char* wei
         if (!g_gguf && shardCount == 0) {
             fatal("no model source found");
         }
+    }
+
+    g_q4open = 0;
+    if (d->arch == ARCH_QWEN4 && !g_pumiceOpen) {
+        const char* gp = spec->ggufPath[0] ? spec->ggufPath : weightDir;
+        if (gguf_open(&g_q4, gp, NULL, 0) != 0) fatal("cannot open qwen4 gguf");
+        g_q4open = 1;
     }
 
     char headPath[512];
@@ -915,8 +1239,17 @@ model_weights createWeights(session s, const model_config* spec, const char* wei
     registerWeightBuffer(&w.theta);
     free(theta);
 
-    w.gammaFinal = loadVecBuffer(s, "model.language_model.norm.weight", d->K, "gammaFinal", -1, 1, 0, 1);
-    registerWeightBufferSmall(&w.gammaFinal);
+    if (d->arch == ARCH_QWEN4) {
+        float* ones = (float*)malloc(sizeof(float) * d->K);
+        for (int i = 0; i < d->K; i++) ones[i] = 1.0f;
+        w.gammaFinal = createBufferNamed(s.dev.device, s.dev.physicalDevice, ones, sizeof(float) * d->K, MEMORY_VRAM, "gammaFinal");
+        countBuffer("gammaFinal", -1, w.gammaFinal);
+        registerWeightBufferSmall(&w.gammaFinal);
+        free(ones);
+    } else {
+        w.gammaFinal = loadVecBuffer(s, "model.language_model.norm.weight", d->K, "gammaFinal", -1, 1, 0, 1);
+        registerWeightBufferSmall(&w.gammaFinal);
+    }
 
     int V = d->vocab;
     w.vocab = V;
@@ -952,6 +1285,27 @@ model_weights createWeights(session s, const model_config* spec, const char* wei
     w.gate = w.tensorBufs + 2 * d->layerCount;
     w.up = w.tensorBufs + 3 * d->layerCount;
     w.down = w.tensorBufs + 4 * d->layerCount;
+
+    if (d->arch == ARCH_QWEN4) {
+        w.hcAttn = (hyper_conn*)calloc((size_t)d->layerCount, sizeof(hyper_conn));
+        w.hcFfn = (hyper_conn*)calloc((size_t)d->layerCount, sizeof(hyper_conn));
+        w.indexerQ = (tensor*)calloc((size_t)d->layerCount, sizeof(tensor));
+        w.indexerK = (tensor*)calloc((size_t)d->layerCount, sizeof(tensor));
+        w.indexerQNorm = (buffer*)calloc((size_t)d->layerCount, sizeof(buffer));
+        w.indexerKNorm = (buffer*)calloc((size_t)d->layerCount, sizeof(buffer));
+        w.pleKey = (tensor*)calloc((size_t)d->layerCount, sizeof(tensor));
+        w.pleValue = (tensor*)calloc((size_t)d->layerCount, sizeof(tensor));
+        w.pleConv = (buffer*)calloc((size_t)d->layerCount, sizeof(buffer));
+        w.pleNormKey = (buffer*)calloc((size_t)d->layerCount, sizeof(buffer));
+        w.pleNormQuery = (buffer*)calloc((size_t)d->layerCount, sizeof(buffer));
+        w.pleNormConv = (buffer*)calloc((size_t)d->layerCount, sizeof(buffer));
+        if (w.hcAttn == NULL || w.hcFfn == NULL || w.indexerQ == NULL || w.indexerK == NULL ||
+            w.indexerQNorm == NULL || w.indexerKNorm == NULL || w.pleKey == NULL || w.pleValue == NULL ||
+            w.pleConv == NULL || w.pleNormKey == NULL || w.pleNormQuery == NULL || w.pleNormConv == NULL) {
+            bufferAllocFail("out of host memory: qwen4 weight table");
+            return w;
+        }
+    }
 
     int isMoe = 0;
     for (int L = 0; L < d->layerCount; L++) {
@@ -996,91 +1350,241 @@ model_weights createWeights(session s, const model_config* spec, const char* wei
         QuantType q = ly->attn.q;
         QuantType f = ly->ffn.q;
 
-        lname(n1, sizeof(n1), L, "input_layernorm.weight");
-        w.gammaIn[L] = loadVecBuffer(s, n1, d->K, "gammaIn", L, 1, 0, 1);
-        registerWeightBufferSmall(&w.gammaIn[L]);
-        lname(n1, sizeof(n1), L, "post_attention_layernorm.weight");
-        w.gammaF[L] = loadVecBuffer(s, n1, d->K, "gammaF", L, 1, 0, 1);
-        registerWeightBufferSmall(&w.gammaF[L]);
+        if (d->arch == ARCH_QWEN35) {
+            lname(n1, sizeof(n1), L, "input_layernorm.weight");
+            w.gammaIn[L] = loadVecBuffer(s, n1, d->K, "gammaIn", L, 1, 0, 1);
+            registerWeightBufferSmall(&w.gammaIn[L]);
+            lname(n1, sizeof(n1), L, "post_attention_layernorm.weight");
+            w.gammaF[L] = loadVecBuffer(s, n1, d->K, "gammaF", L, 1, 0, 1);
+            registerWeightBufferSmall(&w.gammaF[L]);
+        } else {
+            float* ones = (float*)malloc(sizeof(float) * d->K);
+            for (int i = 0; i < d->K; i++) ones[i] = 1.0f;
+            w.gammaIn[L] = createBufferNamed(s.dev.device, s.dev.physicalDevice, ones, sizeof(float) * d->K, MEMORY_VRAM, "gammaIn");
+            registerWeightBufferSmall(&w.gammaIn[L]);
+            w.gammaF[L] = createBufferNamed(s.dev.device, s.dev.physicalDevice, ones, sizeof(float) * d->K, MEMORY_VRAM, "gammaF");
+            registerWeightBufferSmall(&w.gammaF[L]);
+            free(ones);
+        }
 
         char projName[64], outName[64];
         snprintf(projName, sizeof(projName), "proj_%d", L);
         snprintf(outName, sizeof(outName), "out_%d", L);
 
-        if (ly->attn.type == ATTENTION_FULL) {
-            lname(n1, sizeof(n1), L, "self_attn.q_norm.weight");
-            w.qNorm[L] = loadVecBuffer(s, n1, d->headDim, "qNorm", L, 1, 0, 1);
-            registerWeightBufferSmall(&w.qNorm[L]);
-            lname(n1, sizeof(n1), L, "self_attn.k_norm.weight");
-            w.kNorm[L] = loadVecBuffer(s, n1, d->headDim, "kNorm", L, 1, 0, 1);
-            registerWeightBufferSmall(&w.kNorm[L]);
+        if (ly->attn.type == ATTENTION_FULL || ly->attn.type == ATTENTION_SPARSE) {
+            if (d->arch == ARCH_QWEN4) {
+                snprintf(n1, sizeof(n1), "blk.%d.attn_q_norm.weight", L);
+                w.qNorm[L] = loadQ4Vec(s, n1, d->headDim, "qNorm", L, 0);
+                registerWeightBufferSmall(&w.qNorm[L]);
+                snprintf(n1, sizeof(n1), "blk.%d.attn_k_norm.weight", L);
+                w.kNorm[L] = loadQ4Vec(s, n1, d->headDim, "kNorm", L, 0);
+                registerWeightBufferSmall(&w.kNorm[L]);
+                float* mat = NULL;
+                if (!tensorHave(projName, q, d->K, d->qkvN)) mat = q4AttnProj(L, d);
+                loadTensorInto(s, &w.proj[L], projName, L, d->K, d->qkvN, q, 1.0f, mat);
+                free(mat);
+                char on[128];
+                snprintf(on, sizeof(on), "blk.%d.attn_output.weight", L);
+                mat = NULL;
+                if (!tensorHave(outName, q, d->qOff, d->K)) mat = q4mat(on, d->qOff, d->K);
+                loadTensorInto(s, &w.out[L], outName, L, d->qOff, d->K, q, 1.0f, mat);
+                free(mat);
+            } else {
+                lname(n1, sizeof(n1), L, "self_attn.q_norm.weight");
+                w.qNorm[L] = loadVecBuffer(s, n1, d->headDim, "qNorm", L, 1, 0, 1);
+                registerWeightBufferSmall(&w.qNorm[L]);
+                lname(n1, sizeof(n1), L, "self_attn.k_norm.weight");
+                w.kNorm[L] = loadVecBuffer(s, n1, d->headDim, "kNorm", L, 1, 0, 1);
+                registerWeightBufferSmall(&w.kNorm[L]);
 
-            lname(n1, sizeof(n1), L, "self_attn.q_proj.weight");
-            lname(n2, sizeof(n2), L, "self_attn.k_proj.weight");
-            lname(n3, sizeof(n3), L, "self_attn.v_proj.weight");
-            int cols = 0;
-            float* mat = NULL;
-            if (!tensorHave(projName, q, d->K, d->qkvN)) {
-                mat = buildQkvMatrix(shardSource(), n1, n2, n3, d->K, d->headDim, d->heads, &cols);
-                if (cols != d->qkvN) fatal("qkv projection width mismatch");
-            }
-            loadTensorInto(s, &w.proj[L], projName, L, d->K, d->qkvN, q, 1.0f, mat);
-            free(mat);
-
-            lname(n1, sizeof(n1), L, "self_attn.o_proj.weight");
-            const char* on[1] = {n1};
-            mat = NULL;
-            if (!tensorHave(outName, q, d->qOff, d->K)) {
-                mat = buildEngineMatrix(shardSource(), on, 1, d->qOff, &cols);
-                if (cols != d->K) fatal("o_proj width mismatch");
-            }
-            loadTensorInto(s, &w.out[L], outName, L, d->qOff, d->K, q, 1.0f, mat);
-            free(mat);
-        } else {
-            lname(n1, sizeof(n1), L, "linear_attn.conv1d.weight");
-            w.conv[L] = loadConv(s, n1, L, d);
-            registerWeightBufferSmall(&w.conv[L]);
-            lname(n1, sizeof(n1), L, "linear_attn.A_log");
-            w.aLog[L] = loadVecBuffer(s, n1, d->nV, "aLog", L, 0, d->nQk, vGroup);
-            registerWeightBufferSmall(&w.aLog[L]);
-            lname(n1, sizeof(n1), L, "linear_attn.dt_bias");
-            w.dtBias[L] = loadVecBuffer(s, n1, d->nV, "dtBias", L, 0, d->nQk, vGroup);
-            registerWeightBufferSmall(&w.dtBias[L]);
-            lname(n1, sizeof(n1), L, "linear_attn.norm.weight");
-            w.attnNorm[L] = loadVecBuffer(s, n1, d->dim, "attnNorm", L, 0, 0, 1);
-            registerWeightBufferSmall(&w.attnNorm[L]);
-
-            lname(n1, sizeof(n1), L, "linear_attn.in_proj_qkv.weight");
-            lname(n2, sizeof(n2), L, "linear_attn.in_proj_z.weight");
-            lname(n3, sizeof(n3), L, "linear_attn.in_proj_a.weight");
-            lname(n4, sizeof(n4), L, "linear_attn.in_proj_b.weight");
-            const char* pn[4] = {n1, n2, n3, n4};
-            int cols = 0;
-            float* mat = NULL;
-            if (!tensorHave(projName, q, d->K, d->projN)) {
-                mat = buildEngineMatrix(shardSource(), pn, 4, d->K, &cols);
-                if (cols != d->projN) fatal("delta projection width mismatch");
-                if (g_gguf) {
-                    permuteValueHeadColumns(mat, d->K, d->projN, d->projVOff, d->dim, d->nQk, vGroup);
-                    permuteValueHeadColumns(mat, d->K, d->projN, d->projZOff, d->dim, d->nQk, vGroup);
-                    permuteValueHeadColumns(mat, d->K, d->projN, d->projAOff, 1, d->nQk, vGroup);
-                    permuteValueHeadColumns(mat, d->K, d->projN, d->projBOff, 1, d->nQk, vGroup);
+                lname(n1, sizeof(n1), L, "self_attn.q_proj.weight");
+                lname(n2, sizeof(n2), L, "self_attn.k_proj.weight");
+                lname(n3, sizeof(n3), L, "self_attn.v_proj.weight");
+                int cols = 0;
+                float* mat = NULL;
+                if (!tensorHave(projName, q, d->K, d->qkvN)) {
+                    mat = buildQkvMatrix(shardSource(), n1, n2, n3, d->K, d->headDim, d->heads, &cols);
+                    if (cols != d->qkvN) fatal("qkv projection width mismatch");
                 }
-            }
-            loadTensorInto(s, &w.proj[L], projName, L, d->K, d->projN, q, 1.0f, mat);
-            free(mat);
+                loadTensorInto(s, &w.proj[L], projName, L, d->K, d->qkvN, q, 1.0f, mat);
+                free(mat);
 
-            lname(n1, sizeof(n1), L, "linear_attn.out_proj.weight");
-            const char* on[1] = {n1};
-            mat = NULL;
-            int deltaOutRows = d->nV * d->dim;
-            if (!tensorHave(outName, q, deltaOutRows, d->K)) {
-                mat = buildEngineMatrix(shardSource(), on, 1, deltaOutRows, &cols);
-                if (cols != d->K) fatal("out_proj width mismatch");
-                if (g_gguf) permuteValueHeads(mat, (int64_t)d->dim * d->K, d->nQk, vGroup);
+                lname(n1, sizeof(n1), L, "self_attn.o_proj.weight");
+                const char* on[1] = {n1};
+                mat = NULL;
+                if (!tensorHave(outName, q, d->qOff, d->K)) {
+                    mat = buildEngineMatrix(shardSource(), on, 1, d->qOff, &cols);
+                    if (cols != d->K) fatal("o_proj width mismatch");
+                }
+                loadTensorInto(s, &w.out[L], outName, L, d->qOff, d->K, q, 1.0f, mat);
+                free(mat);
             }
-            loadTensorInto(s, &w.out[L], outName, L, deltaOutRows, d->K, q, 1.0f, mat);
-            free(mat);
+        } else {
+            if (d->arch == ARCH_QWEN4) {
+                snprintf(n1, sizeof(n1), "blk.%d.ssm_conv1d.weight", L);
+                w.conv[L] = loadQ4Conv(s, n1, L, d);
+                registerWeightBufferSmall(&w.conv[L]);
+                int vGroup4 = d->nQk > 0 ? d->nV / d->nQk : 1;
+                snprintf(n1, sizeof(n1), "blk.%d.ssm_a", L);
+                w.aLog[L] = loadQ4VecEx(s, n1, d->nV, "aLog", L, 0, 1, vGroup4, d->nQk);
+                registerWeightBufferSmall(&w.aLog[L]);
+                snprintf(n1, sizeof(n1), "blk.%d.ssm_dt.bias", L);
+                w.dtBias[L] = loadQ4VecEx(s, n1, d->nV, "dtBias", L, 0, 0, vGroup4, d->nQk);
+                registerWeightBufferSmall(&w.dtBias[L]);
+                snprintf(n1, sizeof(n1), "blk.%d.ssm_norm.weight", L);
+                w.attnNorm[L] = loadQ4Vec(s, n1, d->dim, "attnNorm", L, 0);
+                registerWeightBufferSmall(&w.attnNorm[L]);
+                float* mat = NULL;
+                if (!tensorHave(projName, q, d->K, d->projN)) mat = q4DeltaProj(L, d);
+                loadTensorInto(s, &w.proj[L], projName, L, d->K, d->projN, q, 1.0f, mat);
+                free(mat);
+                char on[128];
+                snprintf(on, sizeof(on), "blk.%d.ssm_out.weight", L);
+                mat = NULL;
+                int deltaOutRows = d->nV * d->dim;
+                if (!tensorHave(outName, q, deltaOutRows, d->K)) {
+                    mat = q4mat(on, deltaOutRows, d->K);
+                    if (getenv("PUMICE_Q4_NOPERM") == NULL) {
+                        int vGroup = d->nQk > 0 ? d->nV / d->nQk : 1;
+                        permuteValueHeads(mat, (int64_t)d->dim * d->K, d->nQk, vGroup);
+                    }
+                }
+                loadTensorInto(s, &w.out[L], outName, L, deltaOutRows, d->K, q, 1.0f, mat);
+                free(mat);
+            } else {
+                lname(n1, sizeof(n1), L, "linear_attn.conv1d.weight");
+                w.conv[L] = loadConv(s, n1, L, d);
+                registerWeightBufferSmall(&w.conv[L]);
+                lname(n1, sizeof(n1), L, "linear_attn.A_log");
+                w.aLog[L] = loadVecBuffer(s, n1, d->nV, "aLog", L, 0, d->nQk, vGroup);
+                registerWeightBufferSmall(&w.aLog[L]);
+                lname(n1, sizeof(n1), L, "linear_attn.dt_bias");
+                w.dtBias[L] = loadVecBuffer(s, n1, d->nV, "dtBias", L, 0, d->nQk, vGroup);
+                registerWeightBufferSmall(&w.dtBias[L]);
+                lname(n1, sizeof(n1), L, "linear_attn.norm.weight");
+                w.attnNorm[L] = loadVecBuffer(s, n1, d->dim, "attnNorm", L, 0, 0, 1);
+                registerWeightBufferSmall(&w.attnNorm[L]);
+
+                lname(n1, sizeof(n1), L, "linear_attn.in_proj_qkv.weight");
+                lname(n2, sizeof(n2), L, "linear_attn.in_proj_z.weight");
+                lname(n3, sizeof(n3), L, "linear_attn.in_proj_a.weight");
+                lname(n4, sizeof(n4), L, "linear_attn.in_proj_b.weight");
+                const char* pn[4] = {n1, n2, n3, n4};
+                int cols = 0;
+                float* mat = NULL;
+                if (!tensorHave(projName, q, d->K, d->projN)) {
+                    mat = buildEngineMatrix(shardSource(), pn, 4, d->K, &cols);
+                    if (cols != d->projN) fatal("delta projection width mismatch");
+                    if (g_gguf) {
+                        permuteValueHeadColumns(mat, d->K, d->projN, d->projVOff, d->dim, d->nQk, vGroup);
+                        permuteValueHeadColumns(mat, d->K, d->projN, d->projZOff, d->dim, d->nQk, vGroup);
+                        permuteValueHeadColumns(mat, d->K, d->projN, d->projAOff, 1, d->nQk, vGroup);
+                        permuteValueHeadColumns(mat, d->K, d->projN, d->projBOff, 1, d->nQk, vGroup);
+                    }
+                }
+                loadTensorInto(s, &w.proj[L], projName, L, d->K, d->projN, q, 1.0f, mat);
+                free(mat);
+
+                lname(n1, sizeof(n1), L, "linear_attn.out_proj.weight");
+                const char* on[1] = {n1};
+                mat = NULL;
+                int deltaOutRows = d->nV * d->dim;
+                if (!tensorHave(outName, q, deltaOutRows, d->K)) {
+                    mat = buildEngineMatrix(shardSource(), on, 1, deltaOutRows, &cols);
+                    if (cols != d->K) fatal("out_proj width mismatch");
+                    if (g_gguf) permuteValueHeads(mat, (int64_t)d->dim * d->K, d->nQk, vGroup);
+                }
+                loadTensorInto(s, &w.out[L], outName, L, deltaOutRows, d->K, q, 1.0f, mat);
+                free(mat);
+            }
+        }
+
+        if (d->arch == ARCH_QWEN4) {
+            char hn[128], dn[128], un[128];
+            snprintf(hn, sizeof(hn), "blk.%d.hc_attn_norm.weight", L);
+            w.hcAttn[L].norm = loadQ4Vec(s, hn, d->resN, "hcAttnNorm", L, 0);
+            registerWeightBufferSmall(&w.hcAttn[L].norm);
+            snprintf(dn, sizeof(dn), "blk.%d.hc_attn_down_inject.weight", L);
+            snprintf(un, sizeof(un), "blk.%d.hc_attn_up.weight", L);
+            float* dmat = NULL;
+            if (!tensorHave("hcAttnDown", q, d->resN, d->hcLowrank + d->hcCount)) dmat = q4mat(dn, d->resN, d->hcLowrank + d->hcCount);
+            char dname[64];
+            snprintf(dname, sizeof(dname), "hcAttnDown_%d", L);
+            loadTensorInto(s, &w.hcAttn[L].downInject, dname, L, d->resN, d->hcLowrank + d->hcCount, QUANT_FP16, 1.0f, dmat);
+            free(dmat);
+            float* umat = NULL;
+            if (!tensorHave("hcAttnUp", q, d->hcLowrank, d->resN)) umat = q4mat(un, d->hcLowrank, d->resN);
+            char uname[64];
+            snprintf(uname, sizeof(uname), "hcAttnUp_%d", L);
+            loadTensorInto(s, &w.hcAttn[L].up, uname, L, d->hcLowrank, d->resN, QUANT_FP16, 1.0f, umat);
+            free(umat);
+
+            snprintf(hn, sizeof(hn), "blk.%d.hc_ffn_norm.weight", L);
+            w.hcFfn[L].norm = loadQ4Vec(s, hn, d->resN, "hcFfnNorm", L, 0);
+            registerWeightBufferSmall(&w.hcFfn[L].norm);
+            snprintf(dn, sizeof(dn), "blk.%d.hc_ffn_down_inject.weight", L);
+            snprintf(un, sizeof(un), "blk.%d.hc_ffn_up.weight", L);
+            dmat = NULL;
+            if (!tensorHave("hcFfnDown", q, d->resN, d->hcLowrank + d->hcCount)) dmat = q4mat(dn, d->resN, d->hcLowrank + d->hcCount);
+            snprintf(dname, sizeof(dname), "hcFfnDown_%d", L);
+            loadTensorInto(s, &w.hcFfn[L].downInject, dname, L, d->resN, d->hcLowrank + d->hcCount, QUANT_FP16, 1.0f, dmat);
+            free(dmat);
+            umat = NULL;
+            if (!tensorHave("hcFfnUp", q, d->hcLowrank, d->resN)) umat = q4mat(un, d->hcLowrank, d->resN);
+            snprintf(uname, sizeof(uname), "hcFfnUp_%d", L);
+            loadTensorInto(s, &w.hcFfn[L].up, uname, L, d->hcLowrank, d->resN, QUANT_FP16, 1.0f, umat);
+            free(umat);
+
+            if (ly->attn.type == ATTENTION_SPARSE) {
+                char iq[128], ik[128], iqn[128], ikn[128];
+                snprintf(iq, sizeof(iq), "blk.%d.indexer.q_proj.weight", L);
+                snprintf(ik, sizeof(ik), "blk.%d.indexer.k_proj.weight", L);
+                snprintf(iqn, sizeof(iqn), "blk.%d.indexer.q_norm.weight", L);
+                snprintf(ikn, sizeof(ikn), "blk.%d.indexer.k_norm.weight", L);
+                int idxQCols = d->indexerHeads * d->indexerHeadDim;
+                float* qmat = NULL;
+                if (!tensorHave("idxQ", q, d->K, idxQCols)) qmat = q4mat(iq, d->K, idxQCols);
+                char qname[64];
+                snprintf(qname, sizeof(qname), "idxQ_%d", L);
+                loadTensorInto(s, &w.indexerQ[L], qname, L, d->K, idxQCols, QUANT_FP16, 1.0f, qmat);
+                free(qmat);
+                float* kmat = NULL;
+                if (!tensorHave("idxK", q, d->K, d->indexerHeadDim)) kmat = q4mat(ik, d->K, d->indexerHeadDim);
+                char kname[64];
+                snprintf(kname, sizeof(kname), "idxK_%d", L);
+                loadTensorInto(s, &w.indexerK[L], kname, L, d->K, d->indexerHeadDim, QUANT_FP16, 1.0f, kmat);
+                free(kmat);
+                w.indexerQNorm[L] = loadQ4Vec(s, iqn, d->indexerHeadDim, "idxQNorm", L, 0);
+                registerWeightBufferSmall(&w.indexerQNorm[L]);
+                w.indexerKNorm[L] = loadQ4Vec(s, ikn, d->indexerHeadDim, "idxKNorm", L, 0);
+                registerWeightBufferSmall(&w.indexerKNorm[L]);
+            }
+
+            if (ly->hasPle) {
+                char pk[128], pv[128], pc[128], pnk[128], pnq[128], pnc[128];
+                snprintf(pk, sizeof(pk), "blk.%d.ple_key.weight", L);
+                snprintf(pv, sizeof(pv), "blk.%d.ple_value.weight", L);
+                snprintf(pc, sizeof(pc), "blk.%d.ple_conv1d.weight", L);
+                snprintf(pnk, sizeof(pnk), "blk.%d.ple_norm_key.weight", L);
+                snprintf(pnq, sizeof(pnq), "blk.%d.ple_norm_query.weight", L);
+                snprintf(pnc, sizeof(pnc), "blk.%d.ple_norm_conv.weight", L);
+                float* kmat = NULL;
+                if (!tensorHave("pleKey", q, d->pleEmbedDim, d->resN)) kmat = q4mat(pk, d->pleEmbedDim, d->resN);
+                loadTensorInto(s, &w.pleKey[L], "pleKey", L, d->pleEmbedDim, d->resN, QUANT_FP16, 1.0f, kmat);
+                free(kmat);
+                float* vmat = NULL;
+                if (!tensorHave("pleValue", q, d->pleEmbedDim, d->K)) vmat = q4mat(pv, d->pleEmbedDim, d->K);
+                loadTensorInto(s, &w.pleValue[L], "pleValue", L, d->pleEmbedDim, d->K, QUANT_FP16, 1.0f, vmat);
+                free(vmat);
+                w.pleConv[L] = loadQ4Vec(s, pc, d->pleConvKernel * d->resN, "pleConv", L, 0);
+                registerWeightBufferSmall(&w.pleConv[L]);
+                w.pleNormKey[L] = loadQ4Vec(s, pnk, d->resN, "pleNormKey", L, 0);
+                registerWeightBufferSmall(&w.pleNormKey[L]);
+                w.pleNormQuery[L] = loadQ4Vec(s, pnq, d->resN, "pleNormQuery", L, 0);
+                registerWeightBufferSmall(&w.pleNormQuery[L]);
+                w.pleNormConv[L] = loadQ4Vec(s, pnc, d->resN, "pleNormConv", L, 0);
+                registerWeightBufferSmall(&w.pleNormConv[L]);
+            }
         }
 
         if (ly->ffn.type == FFN_SWIGLU) {
@@ -1173,10 +1677,35 @@ model_weights createWeights(session s, const model_config* spec, const char* wei
         }
     }
 
+    if (bufferAllocFailed()) {
+        shardSourceClose();
+        cacheClear();
+        if (g_q4open) { gguf_close(&g_q4); g_q4open = 0; }
+        return w;
+    }
+
+    if (d->arch == ARCH_QWEN4) {
+        QuantType q0 = QUANT_Q8_256;
+        w.hcFinal.norm = loadQ4Vec(s, "output_hc_norm.weight", d->resN, "hcFinalNorm", -1, 0);
+        registerWeightBufferSmall(&w.hcFinal.norm);
+        float* dmat = NULL;
+        if (!tensorHave("hcFinalDown", q0, d->resN, d->hcLowrank)) dmat = q4mat("output_hc_down.weight", d->resN, d->hcLowrank);
+        loadTensorInto(s, &w.hcFinal.downInject, "hcFinalDown", -1, d->resN, d->hcLowrank, QUANT_FP16, 1.0f, dmat);
+        free(dmat);
+        float* umat = NULL;
+        if (!tensorHave("hcFinalUp", q0, d->hcLowrank, d->resN)) umat = q4mat("output_hc_up.weight", d->hcLowrank, d->resN);
+        loadTensorInto(s, &w.hcFinal.up, "hcFinalUp", -1, d->hcLowrank, d->resN, QUANT_FP16, 1.0f, umat);
+        free(umat);
+    }
+
     shardSourceClose();
     cacheClear();
 
     if (g_pumiceWriter != NULL) {
+        if (d->arch == ARCH_QWEN4 && d->hasEngram && g_q4open) {
+            extern void exportEngramTable(pumice_writer* w, gguf* g, const model_dims* d, QuantType q);
+            exportEngramTable(g_pumiceWriter, &g_q4, d, spec->engramQ);
+        }
         exportTokenizer(g_pumiceWriter, spec, modelDir, weightDir);
         pumice_writer_finish(g_pumiceWriter);
         g_pumiceWriter = NULL;
@@ -1184,6 +1713,10 @@ model_weights createWeights(session s, const model_config* spec, const char* wei
     if (g_pumiceOpen) {
         pumice_close(&g_pumice);
         g_pumiceOpen = 0;
+    }
+    if (g_q4open) {
+        gguf_close(&g_q4);
+        g_q4open = 0;
     }
 
     weightFlush();
@@ -1230,6 +1763,42 @@ void destroyWeights(session s, model_weights* w) {
         free(w->router);
         free(w->sharedGate);
     }
+    if (w->hcAttn != NULL) {
+        for (int L = 0; L < w->layerCount; L++) {
+            if (w->hcAttn[L].norm.buffer != VK_NULL_HANDLE) destroyBuffer(s.dev.device, w->hcAttn[L].norm);
+            destroyTensor(s, &w->hcAttn[L].downInject);
+            destroyTensor(s, &w->hcAttn[L].up);
+            if (w->hcFfn[L].norm.buffer != VK_NULL_HANDLE) destroyBuffer(s.dev.device, w->hcFfn[L].norm);
+            destroyTensor(s, &w->hcFfn[L].downInject);
+            destroyTensor(s, &w->hcFfn[L].up);
+            destroyTensor(s, &w->indexerQ[L]);
+            destroyTensor(s, &w->indexerK[L]);
+            if (w->indexerQNorm[L].buffer != VK_NULL_HANDLE) destroyBuffer(s.dev.device, w->indexerQNorm[L]);
+            if (w->indexerKNorm[L].buffer != VK_NULL_HANDLE) destroyBuffer(s.dev.device, w->indexerKNorm[L]);
+            destroyTensor(s, &w->pleKey[L]);
+            destroyTensor(s, &w->pleValue[L]);
+            if (w->pleConv[L].buffer != VK_NULL_HANDLE) destroyBuffer(s.dev.device, w->pleConv[L]);
+            if (w->pleNormKey[L].buffer != VK_NULL_HANDLE) destroyBuffer(s.dev.device, w->pleNormKey[L]);
+            if (w->pleNormQuery[L].buffer != VK_NULL_HANDLE) destroyBuffer(s.dev.device, w->pleNormQuery[L]);
+            if (w->pleNormConv[L].buffer != VK_NULL_HANDLE) destroyBuffer(s.dev.device, w->pleNormConv[L]);
+        }
+        if (w->hcFinal.norm.buffer != VK_NULL_HANDLE) destroyBuffer(s.dev.device, w->hcFinal.norm);
+        destroyTensor(s, &w->hcFinal.downInject);
+        destroyTensor(s, &w->hcFinal.up);
+        free(w->hcAttn);
+        free(w->hcFfn);
+        free(w->indexerQ);
+        free(w->indexerK);
+        free(w->indexerQNorm);
+        free(w->indexerKNorm);
+        free(w->pleKey);
+        free(w->pleValue);
+        free(w->pleConv);
+        free(w->pleNormKey);
+        free(w->pleNormQuery);
+        free(w->pleNormConv);
+    }
+    if (w->engram.f != NULL) fclose(w->engram.f);
     free(w->layerBufs);
     free(w->tensorBufs);
     destroyBuffer(s.dev.device, w->theta);
@@ -1239,4 +1808,5 @@ void destroyWeights(session s, model_weights* w) {
         destroyBuffer(s.dev.device, w->embed);
     }
 }
+
 

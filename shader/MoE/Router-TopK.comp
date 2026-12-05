@@ -11,6 +11,7 @@ layout(push_constant) uniform Params {
     uint N;
     uint K;
     uint slots;
+    uint applyNorm;
 } dims;
 
 layout(set = 0, binding = 0) readonly restrict buffer Act { vec4 x[]; };
@@ -54,7 +55,7 @@ void main() {
     invRms = subSums[0];
 
     for (uint i = e; i < kvec; i += TS) {
-        vec4 nv = xCache[i] * gamma[i] * invRms;
+        vec4 nv = (dims.applyNorm == 1u) ? (xCache[i] * gamma[i] * invRms) : xCache[i];
         xCache[i] = nv;
         xn[m * kvec + i] = nv;
     }

@@ -4,7 +4,7 @@
 
 layout(local_size_x = TS, local_size_y = TS, local_size_z = 1) in;
 
-layout(push_constant) uniform Dimensions { uint M; uint nV; uint nQk; uint realM; } param;
+layout(push_constant) uniform Dimensions { uint M; uint nV; uint nQk; uint realM; uint act; } param;
 
 layout(set = 0, binding = 0) readonly buffer QBuffer { float Q[]; };
 layout(set = 0, binding = 1) readonly buffer KBuffer { float K[]; };
@@ -154,7 +154,8 @@ void main() {
             if (tid < DIM) {
                 uint gi = (mBase + m) * (param.nV * DIM) + h * DIM + tid;
                 float zv = z[gi];
-                yGated[gi] = y_sh[tid] * yinv * wnorm[tid] * (zv / (1.0 + exp(-zv)));
+                float gv = (param.act == 1u) ? (1.0 / (1.0 + exp(-zv))) : (zv / (1.0 + exp(-zv)));
+    yGated[gi] = y_sh[tid] * yinv * wnorm[tid] * gv;
             }
             barrier();
         }

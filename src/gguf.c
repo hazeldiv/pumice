@@ -5,6 +5,8 @@
 #include <ctype.h>
 #include <windows.h>
 #include "gguf.h"
+#include "data.h"
+#include "model.h"
 
 enum {
     GGUF_UINT8 = 0,
@@ -698,6 +700,122 @@ int gguf_meta_i32_array(const gguf* g, const char* key, int32_t** out, int64_t* 
     return 1;
 }
 
+float* gguf_tensor_load_f32(const gguf* g, const gguf_tensor* t, int64_t* outCount) {
+    int64_t n = 1;
+    for (int j = 0; j < t->nDims; j++) n *= t->dims[j];
+    int64_t idx = t - g->tensors;
+    int shard = (idx >= 0 && idx < g->tensorCount) ? g->shardOf[idx] : 0;
+    FILE* f = fopen(g->shards[shard], "rb");
+    if (f == NULL) return NULL;
+    if (_fseeki64(f, g->shardDataStart[shard] + t->offset, SEEK_SET) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    float* out = (float*)malloc(sizeof(float) * (size_t)n);
+    if (out == NULL) {
+        fclose(f);
+        return NULL;
+    }
+    if (t->type == GGUF_TENSOR_F32) {
+        if (fread(out, sizeof(float), (size_t)n, f) != (size_t)n) {
+            free(out);
+            fclose(f);
+            return NULL;
+        }
+    } else if (t->type == GGUF_TENSOR_BF16) {
+        uint16_t chunk[8192];
+        int64_t done = 0;
+        while (done < n) {
+            int64_t c = n - done;
+            if (c > 8192) c = 8192;
+            if (fread(chunk, sizeof(uint16_t), (size_t)c, f) != (size_t)c) {
+                free(out);
+                fclose(f);
+                return NULL;
+            }
+            for (int64_t i = 0; i < c; i++) out[done + i] = bf16_to_float(chunk[i]);
+            done += c;
+        }
+    } else if (t->type == GGUF_TENSOR_F16) {
+        uint16_t chunk[8192];
+        int64_t done = 0;
+        while (done < n) {
+            int64_t c = n - done;
+            if (c > 8192) c = 8192;
+            if (fread(chunk, sizeof(uint16_t), (size_t)c, f) != (size_t)c) {
+                free(out);
+                fclose(f);
+                return NULL;
+            }
+            for (int64_t i = 0; i < c; i++) out[done + i] = fp16_to_float(chunk[i]);
+            done += c;
+        }
+    } else {
+        free(out);
+        fclose(f);
+        return NULL;
+    }
+    fclose(f);
+    if (outCount != NULL) *outCount = n;
+    return out;
+}
+
+int gguf_meta_u64_array(const gguf* g, const char* key, uint64_t** out, int64_t* count) {
+    const gguf_kv* kv = gguf_kv_find(g, key);
+    if (kv == NULL || kv->type != GGUF_ARRAY || kv->arrCount <= 0) return 0;
+    int elem = kv->arrType;
+    int sz = (elem == GGUF_UINT64 || elem == GGUF_INT64) ? 8 :
+             (elem == GGUF_UINT32 || elem == GGUF_INT32) ? 4 :
+             (elem == GGUF_UINT16 || elem == GGUF_INT16) ? 2 :
+             (elem == GGUF_UINT8 || elem == GGUF_INT8 || elem == GGUF_BOOL) ? 1 : 0;
+    if (sz == 0) return 0;
+    FILE* f = fopen(g->path, "rb");
+    if (f == NULL) return 0;
+    if (_fseeki64(f, kv->arrOffset, SEEK_SET) != 0) {
+        fclose(f);
+        return 0;
+    }
+    uint64_t* arr = (uint64_t*)malloc(sizeof(uint64_t) * (size_t)kv->arrCount);
+    uint8_t* raw = (uint8_t*)malloc((size_t)sz * (size_t)kv->arrCount);
+    if (arr == NULL || raw == NULL) {
+        free(arr);
+        free(raw);
+        fclose(f);
+        return 0;
+    }
+    if (fread(raw, (size_t)sz, (size_t)kv->arrCount, f) != (size_t)kv->arrCount) {
+        free(arr);
+        free(raw);
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    for (int64_t i = 0; i < kv->arrCount; i++) {
+        const uint8_t* p = raw + (size_t)i * (size_t)sz;
+        uint64_t v = 0;
+        if (sz == 8) {
+            int64_t sv;
+            memcpy(&sv, p, 8);
+            v = (uint64_t)sv;
+        } else if (sz == 4) {
+            int32_t sv;
+            memcpy(&sv, p, 4);
+            v = (uint64_t)(elem == GGUF_INT32 ? (int64_t)sv : (uint64_t)(uint32_t)sv);
+        } else if (sz == 2) {
+            int16_t sv;
+            memcpy(&sv, p, 2);
+            v = (uint64_t)(elem == GGUF_INT16 ? (int64_t)sv : (uint64_t)(uint16_t)sv);
+        } else {
+            v = (uint64_t)p[0];
+        }
+        arr[i] = v;
+    }
+    free(raw);
+    *out = arr;
+    *count = kv->arrCount;
+    return 1;
+}
+
 const char* gguf_arch(const gguf* g) {
     return gguf_meta_str(g, "general.architecture", "");
 }
@@ -813,6 +931,7 @@ int gguf_as_safetensors(const gguf* g, safetensors* sf) {
             safetensors_close(sf);
             return -1;
         }
+        snprintf(sf->paths[i], sizeof(sf->paths[i]), "%s", g->shards[i]);
     }
     sf->fileCount = g->shardCount;
     sf->tensors = (sa_tensor*)calloc((size_t)g->tensorCount, sizeof(sa_tensor));
@@ -872,6 +991,34 @@ void ggufInfo(const char* path) {
     }
     printf("tensors: %d\n", g.tensorCount);
     printf("tied: %s\n", gguf_find(&g, "output.weight") == NULL ? "yes" : "no");
+    gguf_close(&g);
+    {
+        model_config cfg;
+        char cfgErr[256] = {0};
+        if (loadModelConfig(&cfg, resolved, NULL, 0, 0, cfgErr, sizeof(cfgErr)) == 0) {
+            const model_dims* d = &cfg.dims;
+            printf("parsed: arch=%d layers=%d K=%d ffn=%d heads=%d kv=%d hd=%d\n",
+                   d->arch, d->layerCount, d->K, d->ffnN, d->heads, d->kvHeads, d->headDim);
+            printf("  nQk=%d nV=%d dim=%d experts=%d top=%d moeI=%d shared=%d\n",
+                   d->nQk, d->nV, d->dim, d->experts, d->expertsPerTok, d->moeI, d->sharedExpertI);
+            printf("  hc=%d lowrank=%d resN=%d engram=%d pleLayer=%d pleHeads=%d pleEmbed=%d ngramRows=%lld\n",
+                   d->hcCount, d->hcLowrank, d->resN, d->hasEngram, d->pleLayer, d->pleHeads, d->pleEmbedDim,
+                   (long long)d->ngramRows);
+            printf("  indexer heads=%d kv=%d hd=%d budget=%d ratio=%d\n",
+                   d->indexerHeads, d->indexerKvHeads, d->indexerHeadDim, d->indexerBudget, d->indexerCompressRatio);
+            int full = 0, sparse = 0, delta = 0, ple = 0;
+            for (int i = 0; i < d->layerCount; i++) {
+                if (cfg.layers[i].attn.type == ATTENTION_FULL) full++;
+                else if (cfg.layers[i].attn.type == ATTENTION_SPARSE) sparse++;
+                else if (cfg.layers[i].attn.type == ATTENTION_DELTA) delta++;
+                if (cfg.layers[i].hasPle) ple++;
+            }
+            printf("  layer types: delta=%d sparse=%d full=%d ple=%d\n", delta, sparse, full, ple);
+        } else {
+            printf("parse error: %s\n", cfgErr);
+        }
+    }
+    return;
 
     const char* probes[] = {"token_embd.weight", "output.weight", "blk.0.attn_qkv.weight",
                             "blk.40.ffn_gate_exps.weight", NULL};

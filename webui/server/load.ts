@@ -34,6 +34,7 @@ export function buildLoadOptions(target: string, info: ProbeInfo, body: any): Lo
     layers,
   };
   if (quant && info.experts > 0) quant.expertsVram = expertsVram;
+  if (quant && info.hasEngram) quant.engram = toQuant(body?.engram ?? info.engram, "q8_256");
 
   const autoPrune = process.env.PUMICE_AUTOLOAD_PRUNE;
   const prune = body?.prune !== undefined

@@ -230,6 +230,7 @@ int safetensors_open(safetensors* sf, const char** paths, int count) {
             fprintf(stderr, "cannot open weight file: %s\n", paths[i]);
             return -1;
         }
+        snprintf(sf->paths[i], sizeof(sf->paths[i]), "%s", paths[i]);
         uint64_t hlen = 0;
         if (fread(&hlen, 8, 1, sf->files[i]) != 1) return -1;
         if (hlen == 0 || hlen > (1ull << 30)) return -1;

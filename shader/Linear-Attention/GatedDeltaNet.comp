@@ -10,6 +10,7 @@ layout(push_constant) uniform Dimensions {
     uint v_heads;
     uint qk_heads;
     uint head_dim;
+    uint act;
 } param;
 
 layout(set = 0, binding = 0) readonly buffer QBuffer { float Q[]; };
@@ -139,6 +140,7 @@ void main() {
     if (hlf == 0u) {
         uint zidx = h * DIM + r;
         float zv = z[zidx];
-        yGated[zidx] = y * inv * wnorm[r] * (zv / (1.0 + exp(-zv)));
+        float gv = (param.act == 1u) ? (1.0 / (1.0 + exp(-zv))) : (zv / (1.0 + exp(-zv)));
+        yGated[zidx] = y * inv * wnorm[r] * gv;
     }
 }

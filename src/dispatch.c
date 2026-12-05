@@ -21,8 +21,11 @@ typedef struct pipe_entry {
 } pipe_entry;
 
 typedef struct timing_agg {
+    char phase[16];
     char shader[128];
     double totalMs;
+    double minMs;
+    double maxMs;
     long calls;
 } timing_agg;
 
@@ -188,14 +191,17 @@ static void ensureTimingLog(void) {
     }
 }
 
-static timing_agg* findAgg(const char* shader) {
+static timing_agg* findAgg(const char* phase, const char* shader) {
     for (int i = 0; i < aggCount; i++) {
-        if (strcmp(aggTable[i].shader, shader) == 0) return &aggTable[i];
+        if (strcmp(aggTable[i].shader, shader) == 0 && strcmp(aggTable[i].phase, phase) == 0) return &aggTable[i];
     }
     if (aggCount >= TIMING_AGG_MAX) return NULL;
     timing_agg* a = &aggTable[aggCount++];
+    snprintf(a->phase, sizeof(a->phase), "%s", phase);
     snprintf(a->shader, sizeof(a->shader), "%s", shader);
     a->totalMs = 0.0;
+    a->minMs = 1e30;
+    a->maxMs = 0.0;
     a->calls = 0;
     return a;
 }
@@ -234,18 +240,24 @@ static void logFrame(session s, uint32_t slot, operation ops[], int opCount, con
     for (int i = 0; i < opCount; i++) {
         uint32_t ticks = (uint32_t)stamps[3 + 2 * i] - (uint32_t)stamps[2 + 2 * i];
         double ms = (double)ticks * period / 1000000.0;
-        char layerStr[8];
+        char layerStr[16];
         if (ops[i].layer >= 0) {
             snprintf(layerStr, sizeof(layerStr), "%3d", ops[i].layer);
         } else {
             snprintf(layerStr, sizeof(layerStr), " --");
         }
-        fprintf(timingFile, "[%-7s][tok=%5d][L=%3s] %-38s %10.3f ms\n",
-                phase, token, layerStr, ops[i].shader, ms);
+        int64_t bytes = 0;
+        for (int b = 0; b < ops[i].bufferCount; b++) bytes += ops[i].buffers[b].size;
+        fprintf(timingFile,
+                "[%-7s][tok=%5d][L=%3s][g=%u,%u,%u][bc=%d][by=%lld] %-38s %10.3f ms\n",
+                phase, token, layerStr, (uint32_t)ops[i].dispatchX, (uint32_t)ops[i].dispatchY,
+                (uint32_t)ops[i].dispatchZ, ops[i].bufferCount, (long long)bytes, ops[i].shader, ms);
 
-        timing_agg* a = findAgg(ops[i].shader);
+        timing_agg* a = findAgg(phase, ops[i].shader);
         if (a != NULL) {
             a->totalMs += ms;
+            if (ms < a->minMs) a->minMs = ms;
+            if (ms > a->maxMs) a->maxMs = ms;
             a->calls++;
         }
         grandTotalMs += ms;
@@ -259,8 +271,9 @@ void closeTimingLog(void) {
     fprintf(timingFile, "\n==== timing summary ====\n");
     for (int i = 0; i < aggCount; i++) {
         double avg = aggTable[i].calls > 0 ? aggTable[i].totalMs / aggTable[i].calls : 0.0;
-        fprintf(timingFile, "%-42s calls=%5ld total=%12.3f ms avg=%9.3f ms\n",
-                aggTable[i].shader, aggTable[i].calls, aggTable[i].totalMs, avg);
+        fprintf(timingFile, "%-7s %-42s calls=%5ld total=%12.3f ms avg=%9.3f ms min=%8.3f max=%9.3f\n",
+                aggTable[i].phase, aggTable[i].shader, aggTable[i].calls, aggTable[i].totalMs, avg,
+                aggTable[i].minMs, aggTable[i].maxMs);
     }
     fprintf(timingFile, "grand total: %.3f ms\n", grandTotalMs);
     fclose(timingFile);

@@ -1,0 +1,127 @@
+#version 450
+#extension GL_EXT_shader_8bit_storage : require
+
+#define TS 256
+#define HEAD_DIM 256
+#define NEG_INF -1e30
+
+layout(local_size_x = TS, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc { uint maxCtx; uint kvHeads; uint kvRows; uint gqa; uint headDim; } param;
+
+layout(set = 0, binding = 0) readonly buffer keyBuffer { uint8_t key[]; };
+layout(set = 0, binding = 1) readonly buffer valueBuffer { uint8_t value[]; };
+layout(set = 0, binding = 2) readonly buffer queryBuffer { vec4 query[]; };
+layout(set = 0, binding = 3) writeonly buffer outBuffer { float y[]; };
+layout(set = 0, binding = 4) readonly buffer kScaleBuffer { float kscale[]; };
+layout(set = 0, binding = 5) readonly buffer kZeroBuffer { float kzero[]; };
+layout(set = 0, binding = 6) readonly buffer vScaleBuffer { float vscale[]; };
+layout(set = 0, binding = 7) readonly buffer vZeroBuffer { float vzero[]; };
+layout(set = 0, binding = 8) readonly buffer PositionBuffer { uint position[]; };
+layout(set = 0, binding = 9) readonly buffer MaskBuffer { uint mask[]; };
+
+shared float q_shared[HEAD_DIM];
+shared float s_max[TS];
+shared float s_exp[TS];
+shared float scale_s[TS];
+shared float zero_s[TS];
+shared float vscale_s[TS];
+shared float vzero_s[TS];
+
+void main() {
+    uint KV_HEADS = param.kvHeads;
+    uint KV_TOTAL_ROWS = param.kvRows;
+    uint MAXCTX = param.maxCtx;
+    uint tid = gl_LocalInvocationID.x;
+    uint q_head_id = gl_WorkGroupID.x;
+    uint kv_block_id = q_head_id / param.gqa;
+    uint kv_row_base = kv_block_id * HEAD_DIM;
+    uint context = position[0] + 1u;
+
+    if (tid < HEAD_DIM / 4) {
+        vec4 qv = query[q_head_id * (HEAD_DIM / 4) + tid];
+        q_shared[tid * 4 + 0] = qv.x;
+        q_shared[tid * 4 + 1] = qv.y;
+        q_shared[tid * 4 + 2] = qv.z;
+        q_shared[tid * 4 + 3] = qv.w;
+    }
+    barrier();
+
+    float m_prev = NEG_INF;
+    float d_prev = 0.0;
+    float acc = 0.0;
+
+    uint num_tiles = (context + TS - 1) / TS;
+    for (uint k = 0; k < num_tiles; k++) {
+        uint s = k * TS + tid;
+
+        bool selected = (s < context) && ((mask[s >> 5] >> (s & 31u)) & 1u) != 0u;
+        if (s < context) {
+            scale_s[tid] = kscale[kv_block_id * MAXCTX + s];
+            zero_s[tid] = kzero[kv_block_id * MAXCTX + s];
+            vscale_s[tid] = vscale[kv_block_id * MAXCTX + s];
+            vzero_s[tid] = vzero[kv_block_id * MAXCTX + s];
+        }
+        barrier();
+
+        float score = NEG_INF;
+        if (selected) {
+            score = 0.0;
+            for (uint d = 0; d < HEAD_DIM; d++) {
+                float k_val = float(uint(key[(kv_row_base + d) * MAXCTX + s])) * scale_s[tid] - zero_s[tid];
+                score += q_shared[d] * k_val;
+            }
+        }
+
+        s_max[tid] = score;
+        barrier();
+        for (uint stride = 128; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                s_max[tid] = max(s_max[tid], s_max[tid + stride]);
+            }
+            barrier();
+        }
+        float tile_max = s_max[0];
+
+        float exp_val = (tile_max <= NEG_INF * 0.5) ? 0.0 : exp(score - tile_max);
+        s_exp[tid] = exp_val;
+        barrier();
+        for (uint stride = 128; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                s_exp[tid] += s_exp[tid + stride];
+            }
+            barrier();
+        }
+        float tile_sum = s_exp[0];
+
+        if (tile_sum > 0.0) {
+            float m_next = max(m_prev, tile_max);
+            float alpha = (m_prev <= NEG_INF * 0.5) ? 0.0 : exp(m_prev - m_next);
+            float beta = exp(tile_max - m_next);
+            d_prev = alpha * d_prev + beta * tile_sum;
+
+            s_exp[tid] = exp_val;
+            barrier();
+
+            float tile_acc = 0.0;
+            uint tile_start = k * TS;
+            uint tile_size = context - tile_start;
+            if (tile_size > TS) tile_size = TS;
+            for (uint i = 0; i < tile_size; i++) {
+                uint t = tile_start + i;
+                float v = float(uint(value[t * KV_TOTAL_ROWS + (kv_row_base + tid)])) * vscale_s[i] - vzero_s[i];
+                tile_acc += s_exp[i] * v;
+            }
+
+            acc = acc * alpha + tile_acc * beta;
+            m_prev = m_next;
+        }
+        barrier();
+    }
+
+    if (d_prev > 0.0) {
+        y[q_head_id * HEAD_DIM + tid] = acc / d_prev;
+    } else {
+        y[q_head_id * HEAD_DIM + tid] = 0.0;
+    }
+}

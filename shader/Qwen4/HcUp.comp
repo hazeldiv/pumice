@@ -1,0 +1,34 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint K; uint N; uint hc; uint dOff; uint dStride; } p;
+
+layout(set = 0, binding = 0) readonly buffer D { float d[]; };
+layout(set = 0, binding = 1) readonly buffer W { uvec4 w[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+
+shared float t[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.y;
+    if (tid < p.K) {
+        float v = d[m * p.dStride + p.dOff + tid] / float(p.hc);
+        t[tid] = v / (1.0 + exp(-v));
+    }
+    barrier();
+    uint n = gl_WorkGroupID.x * 256u + tid;
+    if (n >= p.N) return;
+    float acc = 0.0;
+    for (uint k = 0u; k < p.K; k += 8u) {
+        uvec4 raw = w[(k / 8u) * p.N + n];
+        vec4 a = vec4(unpackHalf2x16(raw.x), unpackHalf2x16(raw.y));
+        vec4 b = vec4(unpackHalf2x16(raw.z), unpackHalf2x16(raw.w));
+        acc += t[k] * a.x + t[k + 1u] * a.y + t[k + 2u] * a.z + t[k + 3u] * a.w;
+        acc += t[k + 4u] * b.x + t[k + 5u] * b.y + t[k + 6u] * b.z + t[k + 7u] * b.w;
+    }
+    o[m * p.N + n] = acc;
+}

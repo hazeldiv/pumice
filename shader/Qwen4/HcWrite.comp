@@ -1,0 +1,19 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint K; uint hc; } p;
+
+layout(set = 0, binding = 0) buffer Hyper { float hyper[]; };
+layout(set = 0, binding = 1) readonly buffer Cur { float cur[]; };
+layout(set = 0, binding = 2) readonly buffer Inj { float inj[]; };
+
+void main() {
+    uint e = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.y;
+    uint resN = p.K * p.hc;
+    if (e >= resN) return;
+    uint b = e / p.K;
+    uint i = e % p.K;
+    hyper[m * resN + e] += cur[m * p.K + i] * inj[m * p.hc + b];
+}

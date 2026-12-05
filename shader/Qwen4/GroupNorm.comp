@@ -1,0 +1,35 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint resN; uint group; } p;
+
+layout(set = 0, binding = 0) readonly buffer X { vec4 x[]; };
+layout(set = 0, binding = 1) readonly buffer G { vec4 g[]; };
+layout(set = 0, binding = 2) writeonly buffer O { vec4 o[]; };
+
+shared float red[256];
+
+void main() {
+    uint m = gl_WorkGroupID.y;
+    uint base = m * p.resN + gl_WorkGroupID.x * p.group;
+    uint tid = gl_LocalInvocationID.x;
+    uint nv = p.group / 4u;
+    float s = 0.0;
+    for (uint i = tid; i < nv; i += 256u) {
+        vec4 v = x[(base / 4u) + i];
+        s += dot(v, v);
+    }
+    red[tid] = s;
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1u) {
+        if (tid < st) red[tid] += red[tid + st];
+        barrier();
+    }
+    float inv = inversesqrt(red[0] / float(p.group) + 1e-6);
+    uint gbase = gl_WorkGroupID.x * (p.group / 4u);
+    for (uint i = tid; i < nv; i += 256u) {
+        uint idx = (base / 4u) + i;
+        o[idx] = x[idx] * inv * g[gbase + i];
+    }
+}

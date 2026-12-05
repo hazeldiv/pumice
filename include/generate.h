@@ -45,6 +45,8 @@ typedef struct generator {
     void (*boundaryHook)(void* ctx, int pos);
     void* boundaryHookCtx;
     int boundaryInterval;
+    uint32_t* hostTok;
+    int hostTokCap;
 } generator;
 
 generator* createGenerator(session s, const model_config* spec, const char* weightDir, int verboseWeights);

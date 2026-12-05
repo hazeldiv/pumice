@@ -28,6 +28,9 @@ export interface ProbeInfo {
   prefillChunk: number;
   embed: Quant;
   lmHead: Quant;
+  engram: Quant;
+  hasEngram: boolean;
+  arch: string;
   firstShard: string | null;
 }
 
@@ -53,6 +56,7 @@ export interface QuantConfig {
   prefillChunk: number;
   embed: Quant;
   lmHead: Quant;
+  engram?: Quant;
   expertsVram?: number;
   layers: { attn: Quant; ffn: Quant }[];
 }

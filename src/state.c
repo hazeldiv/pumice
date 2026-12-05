@@ -18,7 +18,7 @@ model_state createState(session s, const model_config* spec, int maxM, int vocab
     int maxCtx = d->maxCtx;
     int mn = maxM * d->K;
 
-    st.layerBufs = (buffer*)calloc((size_t)d->layerCount * 8, sizeof(buffer));
+    st.layerBufs = (buffer*)calloc((size_t)d->layerCount * 10, sizeof(buffer));
     if (st.layerBufs == NULL) {
         bufferAllocFail("out of host memory: state buffer table");
         return st;
@@ -31,6 +31,8 @@ model_state createState(session s, const model_config* spec, int maxM, int vocab
     st.vZero = st.layerBufs + 5 * d->layerCount;
     st.stateS = st.layerBufs + 6 * d->layerCount;
     st.convHist = st.layerBufs + 7 * d->layerCount;
+    st.idxKRaw = st.layerBufs + 8 * d->layerCount;
+    st.idxKCache = st.layerBufs + 9 * d->layerCount;
 
     st.h = createZeroed(s, (int64_t)sizeof(float) * mn, "h");
     st.act = createZeroed(s, (int64_t)sizeof(float) * maxM * d->ffnN, "act");
@@ -49,7 +51,7 @@ model_state createState(session s, const model_config* spec, int maxM, int vocab
 
     for (int L = 0; L < spec->dims.layerCount; L++) {
         const layer* ly = &spec->layers[L];
-        if (ly->attn.type == ATTENTION_FULL) {
+        if (ly->attn.type == ATTENTION_FULL || ly->attn.type == ATTENTION_SPARSE) {
             int64_t cacheBytes = (int64_t)d->kvRows * maxCtx;
             char nk[64], nv[64], nks[64], nkz[64], nvs[64], nvz[64];
             snprintf(nk, sizeof(nk), "kCache_%d", L);
@@ -78,6 +80,15 @@ model_state createState(session s, const model_config* spec, int maxM, int vocab
             char nh[64];
             snprintf(nh, sizeof(nh), "convHist_%d", L);
             st.convHist[L] = createZeroed(s, (int64_t)sizeof(float) * d->convHist * d->zqkvN, nh);
+        }
+        if (ly->attn.type == ATTENTION_SPARSE) {
+            char nkr[64], nkc[64];
+            snprintf(nkr, sizeof(nkr), "idxKRaw_%d", L);
+            snprintf(nkc, sizeof(nkc), "idxKCache_%d", L);
+            int64_t rawRows = (int64_t)maxCtx + 64;
+            int64_t grpRows = (int64_t)(maxCtx / 4 + 16);
+            st.idxKRaw[L] = createZeroed(s, (int64_t)sizeof(float) * rawRows * d->indexerHeadDim, nkr);
+            st.idxKCache[L] = createZeroed(s, (int64_t)sizeof(float) * grpRows * d->indexerHeadDim, nkc);
         }
     }
 
@@ -121,6 +132,42 @@ model_state createState(session s, const model_config* spec, int maxM, int vocab
     st.a8 = createZeroed(s, (int64_t)maxM * maxRed, "a8");
     st.aScale = createZeroed(s, (int64_t)sizeof(uint16_t) * maxM * aBlocks, "aScale");
 
+    if (d->arch == ARCH_QWEN4) {
+        int resN = d->resN;
+        int hc = d->hcCount;
+        st.zeroK = createZeroed(s, (int64_t)sizeof(float) * maxM * d->K, "zeroK");
+        st.resid = createZeroed(s, (int64_t)sizeof(float) * maxM * resN, "hyper");
+        st.hcNormed = createZeroed(s, (int64_t)sizeof(float) * maxM * resN, "hcNormed");
+        st.hcDown = createZeroed(s, (int64_t)sizeof(float) * maxM * (d->hcLowrank + hc), "hcDown");
+        st.hcMix = createZeroed(s, (int64_t)sizeof(float) * maxM * resN, "hcMix");
+        st.hcMixed = createZeroed(s, (int64_t)sizeof(float) * maxM * d->K, "hcMixed");
+        st.hcInj = createZeroed(s, (int64_t)sizeof(float) * maxM * hc, "hcInj");
+        st.cur = createZeroed(s, (int64_t)sizeof(float) * maxM * d->K, "cur");
+        if (d->hasEngram) {
+            float* pleInit = (float*)calloc((size_t)maxM * d->pleEmbedDim, sizeof(float));
+            st.pleEmb = createBufferNamed(s.dev.device, s.dev.physicalDevice, pleInit,
+                                          (int64_t)sizeof(float) * maxM * d->pleEmbedDim, MEMORY_RAM, "pleEmb");
+            free(pleInit);
+            st.pleVal = createZeroed(s, (int64_t)sizeof(float) * maxM * d->K, "pleVal");
+            st.pleKey = createZeroed(s, (int64_t)sizeof(float) * maxM * resN, "pleKey");
+            st.pleKeyNorm = createZeroed(s, (int64_t)sizeof(float) * maxM * resN, "pleKeyNorm");
+            st.pleQueryNorm = createZeroed(s, (int64_t)sizeof(float) * maxM * resN, "pleQueryNorm");
+            st.pleGated = createZeroed(s, (int64_t)sizeof(float) * maxM * resN, "pleGated");
+            st.pleOut = createZeroed(s, (int64_t)sizeof(float) * maxM * resN, "pleOut");
+            int convHist = (d->pleConvKernel - 1) * d->pleConvDilation;
+            st.pleConvHist = createZeroed(s, (int64_t)sizeof(float) * convHist * resN, "pleConvHist");
+        }
+        st.idxQ = createZeroed(s, (int64_t)sizeof(float) * maxM * d->indexerHeads * d->indexerHeadDim, "idxQ");
+        int maxGroups = maxCtx / 4 + 16;
+        int words = (maxCtx + 31) / 32;
+        st.idxScores = createZeroed(s, (int64_t)sizeof(float) * maxM * maxGroups, "idxScores");
+        st.idxMask = createZeroed(s, (int64_t)sizeof(uint32_t) * maxM * words, "idxMask");
+        st.dbgHc = createZeroed(s, (int64_t)sizeof(float) * d->K, "dbgHc");
+        st.dbgDelta = createZeroed(s, (int64_t)sizeof(float) * d->K, "dbgDelta");
+        st.dbgQ = createZeroed(s, (int64_t)sizeof(float) * d->nQk * d->dim, "dbgQ");
+        st.dbgResid = createZeroed(s, (int64_t)sizeof(float) * d->resN, "dbgResid");
+    }
+
     if (d->experts > 0) {
         int slots = d->expertsPerTok + 1;
         uint32_t* idsInit = (uint32_t*)calloc((size_t)maxM * slots, sizeof(uint32_t));
@@ -136,18 +183,21 @@ model_state createState(session s, const model_config* spec, int maxM, int vocab
         st.moeP = createZeroed(s, (int64_t)sizeof(float) * maxM * slots * d->K, "moeP");
     }
 
-    buffer* bufs[37 + 6 * MODEL_MAX_LAYERS] = {
+    buffer* bufs[60 + 8 * MODEL_MAX_LAYERS] = {
         &st.h, &st.act, &st.embStaged, &st.embOut, &st.yGated, &st.attnOut, &st.gAttn, &st.qOut,
         &st.qProj, &st.kProj, &st.vProj, &st.zProj, &st.aProj, &st.bProj,
         &st.maxValue, &st.maxIndex, &st.result,
         &st.gAct, &st.uAct, &st.invRms, &st.qkvRaw, &st.gemvPartial, &st.qkvPartial,
         &st.ffnPartial, &st.linprojPartial, &st.attPartial, &st.smSum, &st.logits, &st.attScores,
-        &st.a8, &st.aScale,
+        &st.a8, &st.aScale, &st.zeroK,
+        &st.resid, &st.hcNormed, &st.hcDown, &st.hcMix, &st.hcMixed, &st.hcInj, &st.cur,
+        &st.pleEmb, &st.pleVal, &st.pleKey, &st.pleKeyNorm, &st.pleQueryNorm, &st.pleGated, &st.pleOut, &st.pleConvHist,
+        &st.idxQ, &st.idxScores, &st.idxMask, &st.dbgHc, &st.dbgDelta, &st.dbgQ, &st.dbgResid,
         &st.moeIds, &st.moeWeights, &st.moeSharedW, &st.moeXn, &st.moeH, &st.moeP
     };
-    int nb = 37;
+    int nb = 60;
     for (int L = 0; L < d->layerCount; L++) {
-        if (spec->layers[L].attn.type == ATTENTION_FULL) {
+        if (spec->layers[L].attn.type == ATTENTION_FULL || spec->layers[L].attn.type == ATTENTION_SPARSE) {
             bufs[nb++] = &st.kCache[L];
             bufs[nb++] = &st.vCache[L];
             bufs[nb++] = &st.kScale[L];
@@ -155,8 +205,12 @@ model_state createState(session s, const model_config* spec, int maxM, int vocab
             bufs[nb++] = &st.vScale[L];
             bufs[nb++] = &st.vZero[L];
         }
+        if (spec->layers[L].attn.type == ATTENTION_SPARSE) {
+            bufs[nb++] = &st.idxKRaw[L];
+            bufs[nb++] = &st.idxKCache[L];
+        }
     }
-    buffer transfer[37 + 6 * MODEL_MAX_LAYERS];
+    buffer transfer[60 + 8 * MODEL_MAX_LAYERS];
     for (int i = 0; i < nb; i++) transfer[i] = *bufs[i];
     createTransferAndCopy(s.dev.device, s.dev.queue, transfer, nb);
     for (int i = 0; i < nb; i++) releaseStaging(s.dev.device, bufs[i]);
@@ -201,6 +255,8 @@ void destroyState(session s, model_state* st) {
         if (st->vZero[L].buffer != VK_NULL_HANDLE) destroyBuffer(s.dev.device, st->vZero[L]);
         if (st->stateS[L].buffer != VK_NULL_HANDLE) destroyBuffer(s.dev.device, st->stateS[L]);
         if (st->convHist[L].buffer != VK_NULL_HANDLE) destroyBuffer(s.dev.device, st->convHist[L]);
+        if (st->idxKRaw != NULL && st->idxKRaw[L].buffer != VK_NULL_HANDLE) destroyBuffer(s.dev.device, st->idxKRaw[L]);
+        if (st->idxKCache != NULL && st->idxKCache[L].buffer != VK_NULL_HANDLE) destroyBuffer(s.dev.device, st->idxKCache[L]);
     }
     free(st->layerBufs);
     destroyBuffer(s.dev.device, st->position);
@@ -222,6 +278,33 @@ void destroyState(session s, model_state* st) {
     destroyBuffer(s.dev.device, st->uAct);
     destroyBuffer(s.dev.device, st->a8);
     destroyBuffer(s.dev.device, st->aScale);
+    if (st->zeroK.buffer != VK_NULL_HANDLE) destroyBuffer(s.dev.device, st->zeroK);
+    if (st->resid.buffer != VK_NULL_HANDLE) {
+        destroyBuffer(s.dev.device, st->resid);
+        destroyBuffer(s.dev.device, st->hcNormed);
+        destroyBuffer(s.dev.device, st->hcDown);
+        destroyBuffer(s.dev.device, st->hcMix);
+        destroyBuffer(s.dev.device, st->hcMixed);
+        destroyBuffer(s.dev.device, st->hcInj);
+        destroyBuffer(s.dev.device, st->cur);
+        if (st->pleEmb.buffer != VK_NULL_HANDLE) {
+            destroyBuffer(s.dev.device, st->pleEmb);
+            destroyBuffer(s.dev.device, st->pleVal);
+            destroyBuffer(s.dev.device, st->pleKey);
+            destroyBuffer(s.dev.device, st->pleKeyNorm);
+            destroyBuffer(s.dev.device, st->pleQueryNorm);
+            destroyBuffer(s.dev.device, st->pleGated);
+            destroyBuffer(s.dev.device, st->pleOut);
+            destroyBuffer(s.dev.device, st->pleConvHist);
+        }
+        destroyBuffer(s.dev.device, st->idxQ);
+        destroyBuffer(s.dev.device, st->idxScores);
+        destroyBuffer(s.dev.device, st->idxMask);
+        destroyBuffer(s.dev.device, st->dbgHc);
+        destroyBuffer(s.dev.device, st->dbgDelta);
+        destroyBuffer(s.dev.device, st->dbgQ);
+        destroyBuffer(s.dev.device, st->dbgResid);
+    }
     if (st->moeIds.buffer != VK_NULL_HANDLE) {
         destroyBuffer(s.dev.device, st->moeIds);
         destroyBuffer(s.dev.device, st->moeWeights);
@@ -252,3 +335,6 @@ uint32_t stateReadPosition(session s, model_state* st) {
 int stateLayerCount(const model_state* st) {
     return st->layerCount;
 }
+
+
+

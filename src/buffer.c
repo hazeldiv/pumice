@@ -1,4 +1,5 @@
 #include <vulkan/vulkan.h>
+#include <windows.h>
 #include "device.h"
 #include "buffer.h"
 #include <string.h>
@@ -16,8 +17,62 @@ static uint32_t findMemoryType(VkPhysicalDevice physicalDevice, VkMemoryRequirem
     return UINT32_MAX;
 }
 
+static int allocateFromAnyType(VkDevice device, VkPhysicalDevice physicalDevice, VkBuffer buffer, VkMemoryRequirements memReqs, VkMemoryPropertyFlags properties, VkDeviceMemory* memory, int* usedType) {
+    VkPhysicalDeviceMemoryProperties memProperties;
+    vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memProperties);
+    int order[VK_MAX_MEMORY_TYPES];
+    int count = 0;
+    for (uint32_t i = 0; i < memProperties.memoryTypeCount; i++) {
+        if (!(memReqs.memoryTypeBits & (1u << i))) continue;
+        if ((memProperties.memoryTypes[i].propertyFlags & properties) != properties) continue;
+        order[count++] = (int)i;
+    }
+    for (int a = 0; a < count; a++) {
+        for (int b = a + 1; b < count; b++) {
+            uint32_t ha = memProperties.memoryTypes[order[a]].heapIndex;
+            uint32_t hb = memProperties.memoryTypes[order[b]].heapIndex;
+            if (memProperties.memoryHeaps[hb].size > memProperties.memoryHeaps[ha].size) {
+                int t = order[a];
+                order[a] = order[b];
+                order[b] = t;
+            }
+        }
+    }
+    for (int a = 0; a < count; a++) {
+        uint32_t i = (uint32_t)order[a];
+        VkMemoryAllocateInfo allocInfo = {0};
+        allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        allocInfo.allocationSize = memReqs.size;
+        allocInfo.memoryTypeIndex = i;
+        VkResult r = vkAllocateMemory(device, &allocInfo, NULL, memory);
+        if (r == VK_SUCCESS) {
+            vkBindBufferMemory(device, buffer, *memory, 0);
+            if (usedType != NULL) *usedType = (int)i;
+            return 0;
+        }
+        if (getenv("PUMICE_ALLOC_DEBUG") != NULL) {
+            MEMORYSTATUSEX ms;
+            ms.dwLength = sizeof(ms);
+            GlobalMemoryStatusEx(&ms);
+            fprintf(stderr, "[alloc] type %u heap %u size %.1fMB failed r=%d physAvail=%.0fMB\n", i,
+                    memProperties.memoryTypes[i].heapIndex, (double)memReqs.size / (1024.0 * 1024.0), (int)r,
+                    (double)ms.ullAvailPhys / (1024.0 * 1024.0));
+        }
+    }
+    return -1;
+}
+
 static int64_t g_deviceLocalBytes = 0;
 static int64_t g_hostVisibleBytes = 0;
+static int g_forceHost = 0;
+
+void bufferSetForceHost(int enabled) {
+    g_forceHost = enabled ? 1 : 0;
+}
+
+int bufferForceHost(void) {
+    return g_forceHost;
+}
 
 static int g_allocFailed = 0;
 static char g_allocError[256] = {0};
@@ -48,20 +103,7 @@ void bufferMemoryTotals(int64_t* deviceLocal, int64_t* hostVisible) {
 
 static int allocateBufferMemory(VkDevice device, VkPhysicalDevice physicalDevice, VkBuffer buffer, VkMemoryRequirements memReqs, VkMemoryPropertyFlags properties, VkDeviceMemory* memory, const char* name) {
     int isDev = (properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
-    uint32_t memoryTypeIndex = findMemoryType(physicalDevice, memReqs, properties);
-    if (memoryTypeIndex == UINT32_MAX) {
-        char msg[256];
-        snprintf(msg, sizeof(msg), "out of %s memory: no suitable memory type for '%s' (%.2f MB)",
-                 isDev ? "GPU" : "host", name ? name : "(unnamed)",
-                 (double)memReqs.size / (1024.0 * 1024.0));
-        bufferAllocFail(msg);
-        return -1;
-    }
-    VkMemoryAllocateInfo allocInfo = {0};
-    allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    allocInfo.allocationSize = memReqs.size;
-    allocInfo.memoryTypeIndex = memoryTypeIndex;
-    if (vkAllocateMemory(device, &allocInfo, NULL, memory) != VK_SUCCESS) {
+    if (allocateFromAnyType(device, physicalDevice, buffer, memReqs, properties, memory, NULL) != 0) {
         char msg[256];
         snprintf(msg, sizeof(msg),
                  "out of %s memory: failed to allocate '%s' (%.2f MB) | device_local=%.2f MB host_visible=%.2f MB",
@@ -72,7 +114,6 @@ static int allocateBufferMemory(VkDevice device, VkPhysicalDevice physicalDevice
         bufferAllocFail(msg);
         return -1;
     }
-    vkBindBufferMemory(device, buffer, *memory, 0);
     if (properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
         g_deviceLocalBytes += memReqs.size;
     } else if (properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
@@ -87,6 +128,7 @@ buffer createBuffer(VkDevice device, VkPhysicalDevice physicalDevice, void* data
 
 buffer createBufferNamed(VkDevice device, VkPhysicalDevice physicalDevice, void* data, int64_t size, int memoryType, const char* name) {
     buffer buf = {0};
+    if (memoryType == MEMORY_VRAM && g_forceHost) memoryType = MEMORY_RAM;
     buf.memoryType = memoryType;
     buf.size = size;
     if (name) {

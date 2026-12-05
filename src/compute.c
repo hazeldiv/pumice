@@ -85,6 +85,11 @@ void serverMain(int argc, char** argv) {
     if (timing) setTimingEnabled(1);
     session s = createSession();
     generator* g = createGenerator(s, &spec, weights, verboseWeights);
+    if (g == NULL) {
+        fprintf(stderr, "server: %s\n", bufferAllocError());
+        destroySession(s);
+        exit(1);
+    }
     if (dumpTopPPath != NULL) generatorSetDumpTopP(g, dumpTopPPath);
     if (dumpDir != NULL) {
         generatorSetDumpDir(g, dumpDir);

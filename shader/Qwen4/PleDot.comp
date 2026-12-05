@@ -1,0 +1,33 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint K; uint hc; } p;
+
+layout(set = 0, binding = 0) readonly buffer KeyNorm { float keyNorm[]; };
+layout(set = 0, binding = 1) readonly buffer QueryNorm { float queryNorm[]; };
+layout(set = 0, binding = 2) writeonly buffer Gate { float gate[]; };
+
+shared float red[256];
+
+void main() {
+    uint b = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = m * p.hc * p.K + b * p.K;
+    float s = 0.0;
+    for (uint i = tid; i < p.K; i += 256u) s += keyNorm[base + i] * queryNorm[base + i];
+    red[tid] = s;
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1u) {
+        if (tid < st) red[tid] += red[tid + st];
+        barrier();
+    }
+    if (tid == 0u) {
+        float dot = red[0] / sqrt(float(p.K));
+        float a = abs(dot);
+        if (a < 1e-6) a = 1e-6;
+        float g = sqrt(a) * (dot < 0.0 ? -1.0 : 1.0);
+        gate[m * p.hc + b] = 1.0 / (1.0 + exp(-g));
+    }
+}

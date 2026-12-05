@@ -16,6 +16,7 @@ const DEFAULT_FORM: ModelForm = {
   embed: "fp16",
   lmHead: "fp16",
   embedLm: "fp16",
+  engram: "q8_256",
   expertsVram: 0,
   kvRamBudgetMB: 512,
   kvDiskBudgetMB: 1024,
@@ -76,6 +77,7 @@ export default function App() {
       embed: p.embed,
       lmHead: p.lmHead,
       embedLm: p.embed,
+      engram: p.engram ?? "q8_256",
       expertsVram: p.experts > 0 ? Math.min(f.expertsVram || p.experts, p.experts) : 0,
     }));
     setSampling((s) => ({ ...s, maxCtx: p.maxCtx, maxNew: Math.min(s.maxNew, p.maxCtx) }));
@@ -143,6 +145,7 @@ export default function App() {
         prefillChunk: form.prefillChunk,
         embed: info?.tied ? form.embedLm : form.embed,
         lmHead: info?.tied ? form.embedLm : form.lmHead,
+        engram: form.engram,
         expertsVram: form.expertsVram,
         kvRamBudget: Math.round(form.kvRamBudgetMB * 1024 * 1024),
         kvDiskBudget: Math.round(form.kvDiskBudgetMB * 1024 * 1024),

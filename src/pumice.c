@@ -82,6 +82,7 @@ static int64_t pumice_type_bytes(int type, const int64_t* dims, int ndim) {
         case PUMICE_T_INT4: return elems / 2;
         case PUMICE_T_BYTES: return elems;
         case PUMICE_T_I32: return elems * 4;
+        case PUMICE_T_I64: return elems * 8;
         default: return -1;
     }
 }
@@ -276,7 +277,7 @@ static int64_t pumice_vram_bytes(const model_config* spec) {
 uint64_t pumice_fingerprint(const model_config* spec) {
     const model_dims* d = &spec->dims;
     uint64_t h = 1469598103934665603ull;
-    uint64_t vals[24];
+    uint64_t vals[40];
     int n = 0;
     vals[n++] = (uint64_t)d->K;
     vals[n++] = (uint64_t)d->layerCount;
@@ -297,6 +298,13 @@ uint64_t pumice_fingerprint(const model_config* spec) {
     vals[n++] = (uint64_t)spec->pruned;
     vals[n++] = (uint64_t)spec->embedQ;
     vals[n++] = (uint64_t)spec->lmHeadQ;
+    vals[n++] = (uint64_t)d->arch;
+    vals[n++] = (uint64_t)d->hcCount;
+    vals[n++] = (uint64_t)d->hcLowrank;
+    vals[n++] = (uint64_t)d->hasEngram;
+    vals[n++] = (uint64_t)d->pleEmbedDim;
+    vals[n++] = (uint64_t)d->indexerHeads;
+    vals[n++] = (uint64_t)spec->engramQ;
     for (int i = 0; i < n; i++) {
         uint64_t x = vals[i];
         for (int b = 0; b < 8; b++) {
@@ -451,6 +459,28 @@ void pumice_writer_tensor(pumice_writer* w, const char* name, int type, const vo
     w->running += bytes;
 }
 
+void pumice_writer_tensor_stream(pumice_writer* w, const char* name, int type, const int64_t* dims, int ndim, int64_t bytes, pumice_stream_fill fill, void* ctx) {
+    w->running = (w->running + 31) & ~(int64_t)31;
+    int64_t offset = w->running - w->dataOffset;
+    hdr_str(w, name);
+    hdr_u32(w, (uint32_t)ndim);
+    for (int i = 0; i < ndim; i++) hdr_u64(w, (uint64_t)dims[i]);
+    hdr_u32(w, (uint32_t)type);
+    hdr_u64(w, (uint64_t)offset);
+    w->tensorCount++;
+    _fseeki64(w->f, w->running, SEEK_SET);
+    uint8_t buf[1 << 20];
+    int64_t done = 0;
+    while (done < bytes) {
+        int64_t c = bytes - done;
+        if (c > (int64_t)sizeof(buf)) c = (int64_t)sizeof(buf);
+        fill(ctx, buf, done, c);
+        fwrite(buf, 1, (size_t)c, w->f);
+        done += c;
+    }
+    w->running += bytes;
+}
+
 void pumice_writer_str_array(pumice_writer* w, const char* name, const char* const* arr, int64_t count) {
     int64_t total = 4;
     for (int64_t i = 0; i < count; i++) total += 4 + (int64_t)strlen(arr[i]);
@@ -536,6 +566,27 @@ void pumice_write_config(pumice_writer* w, const model_config* spec) {
     pumice_writer_u32(w, "pumice.experts_vram", (uint32_t)spec->expertsVram);
     pumice_writer_u32(w, "pumice.embed_quant", (uint32_t)spec->embedQ);
     pumice_writer_u32(w, "pumice.lm_head_quant", (uint32_t)spec->lmHeadQ);
+    pumice_writer_u32(w, "pumice.engram_quant", (uint32_t)spec->engramQ);
+    pumice_writer_u32(w, "pumice.arch", (uint32_t)d->arch);
+    pumice_writer_u32(w, "pumice.hc_count", (uint32_t)d->hcCount);
+    pumice_writer_u32(w, "pumice.hc_lowrank", (uint32_t)d->hcLowrank);
+    pumice_writer_u32(w, "pumice.shared_expert_i", (uint32_t)d->sharedExpertI);
+    pumice_writer_u32(w, "pumice.has_engram", (uint32_t)d->hasEngram);
+    pumice_writer_u32(w, "pumice.ple_layer", (uint32_t)d->pleLayer);
+    pumice_writer_u32(w, "pumice.ple_ngram", (uint32_t)d->pleNgram);
+    pumice_writer_u32(w, "pumice.ple_heads_per_ngram", (uint32_t)d->pleHeadsPerNgram);
+    pumice_writer_u32(w, "pumice.ple_heads", (uint32_t)d->pleHeads);
+    pumice_writer_u32(w, "pumice.ple_head_dim", (uint32_t)d->pleHeadDim);
+    pumice_writer_u32(w, "pumice.ple_embed_dim", (uint32_t)d->pleEmbedDim);
+    pumice_writer_u32(w, "pumice.ple_conv_kernel", (uint32_t)d->pleConvKernel);
+    pumice_writer_u32(w, "pumice.ple_conv_dilation", (uint32_t)d->pleConvDilation);
+    pumice_writer_u32(w, "pumice.ple_eos", (uint32_t)d->pleEos);
+    pumice_writer_u64(w, "pumice.ngram_rows", (uint64_t)d->ngramRows);
+    pumice_writer_u32(w, "pumice.indexer_heads", (uint32_t)d->indexerHeads);
+    pumice_writer_u32(w, "pumice.indexer_kv_heads", (uint32_t)d->indexerKvHeads);
+    pumice_writer_u32(w, "pumice.indexer_head_dim", (uint32_t)d->indexerHeadDim);
+    pumice_writer_u32(w, "pumice.indexer_budget", (uint32_t)d->indexerBudget);
+    pumice_writer_u32(w, "pumice.indexer_compress_ratio", (uint32_t)d->indexerCompressRatio);
     pumice_writer_u64(w, "pumice.fingerprint", pumice_fingerprint(spec));
 
     int32_t* tmp = (int32_t*)malloc(sizeof(int32_t) * (size_t)d->layerCount);
@@ -547,4 +598,18 @@ void pumice_write_config(pumice_writer* w, const model_config* spec) {
     for (int i = 0; i < d->layerCount; i++) tmp[i] = (int32_t)spec->layers[i].ffn.q;
     pumice_writer_i32(w, "config.layer_ffn_quant", tmp, d->layerCount);
     free(tmp);
+
+    if (d->arch == ARCH_QWEN4 && d->hasEngram) {
+        int64_t* pv = (int64_t*)malloc(sizeof(int64_t) * (size_t)d->pleHeads * 3);
+        if (pv == NULL) return;
+        for (int i = 0; i < d->pleHeads; i++) pv[i] = d->pleHeadOffset[i];
+        int64_t pd[1] = {d->pleHeads};
+        pumice_writer_tensor(w, "config.ple_head_offset", PUMICE_T_I64, pv, d->pleHeads * 8, pd, 1);
+        for (int i = 0; i < d->pleHeads; i++) pv[i] = d->pleHeadVocabSize[i];
+        pumice_writer_tensor(w, "config.ple_head_vocab", PUMICE_T_I64, pv, d->pleHeads * 8, pd, 1);
+        int64_t md[1] = {d->pleNgram};
+        for (int i = 0; i < d->pleNgram; i++) pv[i] = d->pleLayerMul[i];
+        pumice_writer_tensor(w, "config.ple_layer_mul", PUMICE_T_I64, pv, d->pleNgram * 8, md, 1);
+        free(pv);
+    }
 }

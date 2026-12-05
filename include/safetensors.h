@@ -26,6 +26,7 @@ typedef struct {
 
 typedef struct {
     FILE* files[SA_MAX_FILES];
+    char paths[SA_MAX_FILES][512];
     int fileCount;
     sa_tensor* tensors;
     int tensorCount;

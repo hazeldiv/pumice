@@ -1,0 +1,47 @@
+#version 450
+#define HD 128
+#define ROT 64
+#define HALF 32
+
+layout(local_size_x = HD, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint M; uint basePos; uint usePos; uint heads; } p;
+
+layout(set = 0, binding = 0) buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer G { float g[]; };
+layout(set = 0, binding = 2) readonly buffer Theta { float theta[]; };
+layout(set = 0, binding = 3) readonly buffer Pos { uint position[]; };
+
+shared float red[HD];
+
+void main() {
+    uint d = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint base = m * (p.heads * HD) + h * HD;
+
+    float v = q[base + d];
+    red[d] = v * v;
+    barrier();
+    for (uint s = HD / 2u; s > 0u; s >>= 1u) {
+        if (d < s) red[d] += red[d + s];
+        barrier();
+    }
+    float inv = inversesqrt(red[0] / float(HD) + 1e-6);
+    float nv = v * inv * g[d];
+    barrier();
+    red[d] = nv;
+    barrier();
+
+    uint pos = (p.usePos != 0u) ? position[0] : (p.basePos + m);
+    float rv = nv;
+    if (d < ROT) {
+        float ang = float(pos) * theta[d & (HALF - 1u)];
+        float ca = cos(ang);
+        float sa = sin(ang);
+        if (d < HALF) rv = red[d] * ca - red[d + HALF] * sa;
+        else rv = red[d - HALF] * sa + red[d] * ca;
+    }
+    q[base + d] = rv;
+}
+

@@ -54,10 +54,12 @@ int64_t gguf_meta_arr_count(const gguf* g, const char* key, int64_t def);
 int gguf_meta_str_array(const gguf* g, const char* key, char*** out, int64_t* count);
 void gguf_str_array_free(char** arr, int64_t count);
 int gguf_meta_i32_array(const gguf* g, const char* key, int32_t** out, int64_t* count);
+int gguf_meta_u64_array(const gguf* g, const char* key, uint64_t** out, int64_t* count);
 int gguf_meta_int_arch(const gguf* g, const char* suffix, int64_t def);
 double gguf_meta_num_arch(const gguf* g, const char* suffix, double def);
 const char* gguf_arch(const gguf* g);
 const gguf_tensor* gguf_find(const gguf* g, const char* name);
 int gguf_as_safetensors(const gguf* g, safetensors* sf);
+float* gguf_tensor_load_f32(const gguf* g, const gguf_tensor* t, int64_t* outCount);
 
 #endif

@@ -5,16 +5,23 @@
 
 #define MODEL_MAX_LAYERS 64
 #define MODEL_EOS 81896
-#define MODEL_MAX_OPS 2048
+#define MODEL_MAX_OPS 4096
 #define MAX_PENALTY_LEN 1024
 #define ATT_MAX_CHUNKS 1024
 #define ATT_CHUNK_TOKENS 256
 #define ACT_QUANT_BLOCK 64
+#define MODEL_MAX_PLE_HEADS 32
+
+typedef enum {
+    ARCH_QWEN35,
+    ARCH_QWEN4
+} model_arch;
 
 typedef enum {
     ATTENTION_NONE,
     ATTENTION_FULL,
-    ATTENTION_DELTA
+    ATTENTION_DELTA,
+    ATTENTION_SPARSE
 } attention_type;
 
 typedef struct attention {
@@ -36,9 +43,11 @@ typedef struct ffn {
 typedef struct layer {
     attention attn;
     ffn ffn;
+    int hasPle;
 } layer;
 
 typedef struct model_dims {
+    int arch;
     int layerCount;
     int K;
     int qkvN;
@@ -67,6 +76,7 @@ typedef struct model_dims {
     int experts;
     int expertsPerTok;
     int moeI;
+    int sharedExpertI;
     int maxCtx;
     int vocab;
     int eos;
@@ -74,6 +84,29 @@ typedef struct model_dims {
     double ropeTheta;
     double partialRotary;
     int tied;
+    int hcCount;
+    int hcLowrank;
+    int resN;
+    int hasEngram;
+    int pleLayer;
+    int pleNgram;
+    int pleHeadsPerNgram;
+    int pleHeads;
+    int pleHeadDim;
+    int pleEmbedDim;
+    int pleConvKernel;
+    int pleConvDilation;
+    int ngramVocabBase;
+    int64_t pleHeadOffset[MODEL_MAX_PLE_HEADS];
+    int64_t pleHeadVocabSize[MODEL_MAX_PLE_HEADS];
+    int64_t pleLayerMul[8];
+    int64_t ngramRows;
+    int pleEos;
+    int indexerHeads;
+    int indexerKvHeads;
+    int indexerHeadDim;
+    int indexerBudget;
+    int indexerCompressRatio;
 } model_dims;
 
 typedef struct model_config {
@@ -84,6 +117,7 @@ typedef struct model_config {
     layer layers[MODEL_MAX_LAYERS];
     QuantType embedQ;
     QuantType lmHeadQ;
+    QuantType engramQ;
     int expertsVram;
     int pruned;
 } model_config;

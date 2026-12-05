@@ -11,6 +11,7 @@ export interface ModelForm {
   embed: Quant;
   lmHead: Quant;
   embedLm: Quant;
+  engram: Quant;
   expertsVram: number;
   kvRamBudgetMB: number;
   kvDiskBudgetMB: number;
@@ -68,6 +69,8 @@ export function ModelTab(props: Props) {
         <div className={info.ok ? "note ok" : "note error"}>
           <b>{info.kind}</b>
           {info.ok ? ` — ${info.layers} layers` : ""}
+          {info.arch ? ` — ${info.arch}` : ""}
+          {info.hasEngram ? " — engram" : ""}
           {info.errors.length > 0 && <div>{info.errors.join("; ")}</div>}
           {info.warnings.length > 0 && <div className="muted">{info.warnings.join("; ")}</div>}
         </div>
@@ -114,6 +117,15 @@ export function ModelTab(props: Props) {
               </select>
             </label>
           </>
+        )}
+        {info?.hasEngram && (
+          <label className="field">
+            Engram quant (disk)
+            <select value={form.engram} disabled={locked}
+              onChange={(e) => props.onForm({ engram: e.target.value as Quant })}>
+              {QUANTS.map((q) => <option key={q} value={q}>{q.toUpperCase()}</option>)}
+            </select>
+          </label>
         )}
         {isMoe && (
           <label className="field">

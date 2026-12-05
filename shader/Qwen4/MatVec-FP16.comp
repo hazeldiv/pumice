@@ -1,0 +1,26 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint K; uint N; } p;
+
+layout(set = 0, binding = 0) readonly buffer X { vec4 x[]; };
+layout(set = 0, binding = 1) readonly buffer W { uvec4 w[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+
+void main() {
+    uint n = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.y;
+    if (n >= p.N) return;
+    uint xb = m * (p.K / 4u);
+    float acc = 0.0;
+    for (uint k = 0u; k < p.K; k += 8u) {
+        uvec4 raw = w[(k / 8u) * p.N + n];
+        vec4 a = vec4(unpackHalf2x16(raw.x), unpackHalf2x16(raw.y));
+        vec4 b = vec4(unpackHalf2x16(raw.z), unpackHalf2x16(raw.w));
+        acc += dot(x[xb + k / 4u], a) + dot(x[xb + k / 4u + 1u], b);
+    }
+    o[m * p.N + n] = acc;
+}

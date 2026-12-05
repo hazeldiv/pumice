@@ -114,6 +114,7 @@ export class EngineManager {
         prefill_chunk: opts.quant.prefillChunk,
         embed: opts.quant.embed,
         lm_head: opts.quant.lmHead,
+        engram: opts.quant.engram,
         experts_vram: opts.quant.expertsVram,
         layers: opts.quant.layers,
       }, null, 2));

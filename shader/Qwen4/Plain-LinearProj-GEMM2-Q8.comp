@@ -1,0 +1,84 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#define TS 16
+#define TN 32
+#define vec 4
+
+layout(local_size_x = TS, local_size_y = TS, local_size_z = 1) in;
+
+layout(push_constant) uniform Dimensions { uint M; uint N; uint K; uint kOff; uint vOff; uint zOff; uint aOff; uint bOff; uint block; } dims;
+
+layout(set = 0, binding = 0) readonly restrict buffer MatrixA { vec4 x[]; };
+layout(set = 0, binding = 1) readonly restrict buffer MatrixB { vec4 gamma[]; };
+layout(set = 0, binding = 2) readonly restrict buffer MatrixC { uvec4 w[]; };
+layout(set = 0, binding = 3) writeonly restrict buffer MatrixD { float qOut[]; };
+layout(set = 0, binding = 4) writeonly restrict buffer MatrixE { float kOut[]; };
+layout(set = 0, binding = 5) writeonly restrict buffer MatrixF { float vOut[]; };
+layout(set = 0, binding = 6) writeonly restrict buffer MatrixZ { float zOut[]; };
+layout(set = 0, binding = 7) writeonly restrict buffer MatrixH { float aOut[]; };
+layout(set = 0, binding = 8) writeonly restrict buffer MatrixI { float bOut[]; };
+layout(set = 0, binding = 9) readonly restrict buffer MatrixJ { float16_t scale[]; };
+layout(set = 0, binding = 10) readonly restrict buffer InvRms { float invRms[]; };
+
+shared vec4 Asub[4][TS];
+shared vec4 Bsub[4][TN];
+
+vec4 unpackInt8x4(uint p) {
+    return vec4(ivec4(bitfieldExtract(int(p), 0, 8), bitfieldExtract(int(p), 8, 8),
+                      bitfieldExtract(int(p), 16, 8), bitfieldExtract(int(p), 24, 8)));
+}
+
+void main() {
+    uint row = gl_LocalInvocationID.y;
+    uint col = gl_LocalInvocationID.x;
+    uint tid = row * TS + col;
+    uint mGlobal = gl_WorkGroupID.y * TS + row;
+    uint nBase = gl_WorkGroupID.x * TN;
+
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+
+    for (uint t = 0; t < dims.K / TS; t++) {
+        uint g = (t * 16u) / dims.block;
+        if (tid < 64) {
+            uint m = tid / 4;
+            uint kv = tid % 4;
+            uint mg = gl_WorkGroupID.y * TS + m;
+            Asub[kv][m] = x[mg * (dims.K / vec) + t * 4 + kv];
+        }
+        if (tid < 32) {
+            uint c = tid;
+            float s = float(scale[g * dims.N + nBase + c]);
+            uvec4 raw = w[t * dims.N + nBase + c];
+            Bsub[0][c] = unpackInt8x4(raw.x) * s;
+            Bsub[1][c] = unpackInt8x4(raw.y) * s;
+            Bsub[2][c] = unpackInt8x4(raw.z) * s;
+            Bsub[3][c] = unpackInt8x4(raw.w) * s;
+        }
+        barrier();
+        #pragma unroll
+        for (uint kv = 0; kv < 4; kv++) {
+            vec4 a = Asub[kv][row];
+            acc0 += dot(a, Bsub[kv][col * 2]);
+            acc1 += dot(a, Bsub[kv][col * 2 + 1]);
+        }
+        barrier();
+    }
+
+    uint n0 = nBase + col * 2;
+    uint ng = n0;
+    if (ng < dims.kOff)         qOut[mGlobal * dims.kOff + ng] = acc0;
+    else if (ng < dims.vOff)    kOut[mGlobal * dims.kOff + (ng - dims.kOff)] = acc0;
+    else if (ng < dims.zOff)    vOut[mGlobal * (dims.zOff - dims.vOff) + (ng - dims.vOff)] = acc0;
+    else if (ng < dims.aOff)    zOut[mGlobal * (dims.zOff - dims.vOff) + (ng - dims.zOff)] = acc0;
+    else if (ng < dims.bOff)    aOut[mGlobal * (dims.bOff - dims.aOff) + (ng - dims.aOff)] = acc0;
+    else                        bOut[mGlobal * (dims.bOff - dims.aOff) + (ng - dims.bOff)] = acc0;
+    ng = n0 + 1;
+    if (ng < dims.kOff)         qOut[mGlobal * dims.kOff + ng] = acc1;
+    else if (ng < dims.vOff)    kOut[mGlobal * dims.kOff + (ng - dims.kOff)] = acc1;
+    else if (ng < dims.zOff)    vOut[mGlobal * (dims.zOff - dims.vOff) + (ng - dims.vOff)] = acc1;
+    else if (ng < dims.aOff)    zOut[mGlobal * (dims.zOff - dims.vOff) + (ng - dims.zOff)] = acc1;
+    else if (ng < dims.bOff)    aOut[mGlobal * (dims.bOff - dims.aOff) + (ng - dims.aOff)] = acc1;
+    else                        bOut[mGlobal * (dims.bOff - dims.aOff) + (ng - dims.bOff)] = acc1;
+}

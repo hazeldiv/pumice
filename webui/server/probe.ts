@@ -155,6 +155,9 @@ function emptyInfo(kind: ProbeInfo["kind"], target: string, name: string): Probe
     prefillChunk: DEFAULT_PREFILL,
     embed: "fp16",
     lmHead: "fp16",
+    engram: "q8_256",
+    hasEngram: false,
+    arch: "",
     firstShard: null,
   };
 }
@@ -315,6 +318,7 @@ function applyExistingQuant(info: ProbeInfo, dir: string): void {
   const combined = data["embed/lm_head"];
   info.embed = normalizeQuant(combined ?? data.embed);
   info.lmHead = normalizeQuant(combined ?? data.lm_head);
+  if (data.engram !== undefined) info.engram = normalizeQuant(data.engram);
   info.prefillChunk = Number(data.prefill_chunk ?? DEFAULT_PREFILL) || DEFAULT_PREFILL;
   if (data.max_ctx) info.maxCtx = Number(data.max_ctx);
 }
@@ -473,6 +477,9 @@ export function readGgufInfo(target: string): ProbeInfo {
   info.maxPos = maxPos;
   info.experts = Number(archGet(meta, "expert_count") ?? 0) || 0;
   info.tied = !tensors.has("output.weight");
+  const arch = String(meta.get("general.architecture") ?? "");
+  info.arch = arch === "qwen4exp" ? "qwen4" : arch.startsWith("qwen3") ? "qwen35" : arch;
+  info.hasEngram = tensors.has("per_layer_token_embd.weight");
   info.ok = true;
   applyExistingQuant(info, path.dirname(canonical));
   return info;
@@ -554,6 +561,9 @@ export function readPumiceInfo(target: string): ProbeInfo {
   info.ffnQuants = fq.map((v) => QUANT_BY_VALUE[v] ?? "fp16");
   info.embed = QUANT_BY_VALUE[Number(kvs.get("pumice.embed_quant") ?? 16)] ?? "fp16";
   info.lmHead = QUANT_BY_VALUE[Number(kvs.get("pumice.lm_head_quant") ?? 16)] ?? "fp16";
+  info.engram = QUANT_BY_VALUE[Number(kvs.get("pumice.engram_quant") ?? 12)] ?? "q8_256";
+  info.hasEngram = Number(kvs.get("pumice.has_engram") ?? 0) !== 0;
+  info.arch = Number(kvs.get("pumice.arch") ?? 0) === 1 ? "qwen4" : "qwen35";
   info.maxCtx = maxCtx;
   info.maxPos = maxCtx;
   info.prefillChunk = Number(kvs.get("pumice.prefill_chunk") ?? DEFAULT_PREFILL) || DEFAULT_PREFILL;

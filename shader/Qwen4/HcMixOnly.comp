@@ -1,0 +1,22 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint K; uint hc; } p;
+
+layout(set = 0, binding = 0) readonly buffer Mix { float mixv[]; };
+layout(set = 0, binding = 1) readonly buffer Normed { float normed[]; };
+layout(set = 0, binding = 2) writeonly buffer Out { float outv[]; };
+
+void main() {
+    uint e = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.y;
+    if (e >= p.K) return;
+    float s = 0.0;
+    for (uint b = 0u; b < p.hc; b++) {
+        float xv = mixv[m * p.hc * p.K + b * p.K + e];
+        float nv = normed[m * p.hc * p.K + b * p.K + e];
+        s += (1.0 / (1.0 + exp(-xv))) * nv;
+    }
+    outv[m * p.K + e] = s / float(p.hc);
+}

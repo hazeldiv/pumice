@@ -153,6 +153,7 @@ static void deriveDims(model_dims* d) {
     d->projBOff = d->projAOff + d->nV;
     d->projN = d->projBOff + d->nV;
     d->zqkvN = 2 * d->nQk * d->dim + d->nV * d->dim;
+    d->resN = d->hcCount > 0 ? d->hcCount * d->K : d->K;
 }
 
 static void validateDims(const model_dims* d) {
@@ -178,7 +179,27 @@ static void loadQuantConfig(model_config* cfg, const char* dir, const char* over
         snprintf(path, sizeof(path), "%s/quant_config.json", dir);
     }
     json_value* qc = json_parse_file(path);
-    if (qc == NULL) cfg_fatal("cannot parse quant_config.json");
+    if (qc == NULL) {
+        if (d->arch == ARCH_QWEN4) {
+            d->maxCtx = 8192;
+            if (maxCtxOverride > 0) d->maxCtx = maxCtxOverride;
+            if (maxPos > 0 && d->maxCtx > maxPos) d->maxCtx = maxPos;
+            d->prefillChunk = 256;
+            cfg->embedQ = QUANT_Q8_256;
+            cfg->lmHeadQ = QUANT_Q8_256;
+            cfg->engramQ = QUANT_Q8_256;
+            for (int i = 0; i < d->layerCount; i++) {
+                cfg->layers[i].attn.q = QUANT_Q4_256;
+                cfg->layers[i].ffn.q = QUANT_Q4_256;
+                cfg->layers[i].ffn.type = FFN_MOE;
+            }
+            cfg->expertsVram = d->experts;
+            snprintf(cfg->name, sizeof(cfg->name), "%s", "model");
+            cfg->shaderDir[0] = '\0';
+            return;
+        }
+        cfg_fatal("cannot parse quant_config.json");
+    }
 
     d->maxCtx = json_get_int(qc, "max_ctx", 0);
     if (d->maxCtx <= 0) d->maxCtx = json_get_int(qc, "max-ctx", 32768);
@@ -193,6 +214,7 @@ static void loadQuantConfig(model_config* cfg, const char* dir, const char* over
     const char* combined = json_get_str(qc, "embed/lm_head", NULL);
     cfg->embedQ = parse_quant(combined ? combined : json_get_str(qc, "embed", "fp16"), QUANT_FP16);
     cfg->lmHeadQ = parse_quant(combined ? combined : json_get_str(qc, "lm_head", "fp16"), QUANT_FP16);
+    cfg->engramQ = parse_quant(json_get_str(qc, "engram", "q8_256"), QUANT_Q8_256);
 
     json_value* layers = json_get(qc, "layers");
     if (layers == NULL || layers->type != JSON_ARRAY || layers->count != d->layerCount) {
@@ -215,12 +237,131 @@ static void loadQuantConfig(model_config* cfg, const char* dir, const char* over
     json_free(qc);
 }
 
+static void loadQwen4GgufConfig(model_config* cfg, gguf* g, const char* ggufPath, const char* quantConfigPath, int maxCtxOverride, int pruned) {
+    memset(cfg, 0, sizeof(model_config));
+    model_dims* d = &cfg->dims;
+    d->arch = ARCH_QWEN4;
+
+    d->K = (int)gguf_meta_int_arch(g, "embedding_length", 0);
+    d->layerCount = (int)gguf_meta_int_arch(g, "block_count", 0);
+    int64_t nextn = gguf_meta_int_arch(g, "nextn_predict_layers", 0);
+    if (nextn > 0 && nextn < d->layerCount) d->layerCount -= (int)nextn;
+    d->heads = (int)gguf_meta_int_arch(g, "attention.head_count", 0);
+    d->kvHeads = (int)gguf_meta_int_arch(g, "attention.head_count_kv", 0);
+    d->headDim = (int)gguf_meta_int_arch(g, "attention.key_length", 0);
+    d->ropeTheta = gguf_meta_num_arch(g, "rope.freq_base", 1e7);
+    d->convHist = (int)gguf_meta_int_arch(g, "ssm.conv_kernel", 4) - 1;
+    d->nQk = (int)gguf_meta_int_arch(g, "ssm.group_count", 0);
+    d->dim = (int)gguf_meta_int_arch(g, "ssm.state_size", 0);
+    d->experts = (int)gguf_meta_int_arch(g, "expert_count", 0);
+    d->expertsPerTok = (int)gguf_meta_int_arch(g, "expert_used_count", 0);
+    d->moeI = (int)gguf_meta_int_arch(g, "expert_feed_forward_length", 0);
+    d->sharedExpertI = (int)gguf_meta_int_arch(g, "expert_shared_feed_forward_length", d->moeI);
+    d->ffnN = d->moeI;
+    d->hcCount = (int)gguf_meta_int_arch(g, "hyper_connection.count", 4);
+    d->hcLowrank = (int)gguf_meta_int_arch(g, "hyper_connection.low_rank", 256);
+
+    int64_t inner = gguf_meta_int_arch(g, "ssm.inner_size", 0);
+    if (d->dim > 0 && inner > 0 && inner % d->dim == 0) d->nV = (int)(inner / d->dim);
+
+    int64_t ropeDim = gguf_meta_int_arch(g, "rope.dimension_count", 0);
+    d->partialRotary = (d->headDim > 0 && ropeDim > 0) ? (double)ropeDim / d->headDim : 0.25;
+
+    d->indexerHeads = (int)gguf_meta_int_arch(g, "attention.indexer.head_count", 4);
+    d->indexerKvHeads = 1;
+    d->indexerHeadDim = (int)gguf_meta_int_arch(g, "attention.indexer.key_length", 128);
+    d->indexerBudget = (int)gguf_meta_int_arch(g, "attention.indexer.top_k", 2048);
+
+    uint64_t* recurrent = NULL;
+    int64_t recurrentCount = 0;
+    gguf_meta_u64_array(g, "qwen4exp.attention.recurrent_layers", &recurrent, &recurrentCount);
+    uint64_t* ratios = NULL;
+    int64_t ratioCount = 0;
+    gguf_meta_u64_array(g, "qwen4exp.attention.compress_ratios", &ratios, &ratioCount);
+    d->indexerCompressRatio = 4;
+    for (int i = 0; i < d->layerCount && i < ratioCount; i++) {
+        if (ratios[i] > 0) { d->indexerCompressRatio = (int)ratios[i]; break; }
+    }
+    for (int i = 0; i < d->layerCount; i++) {
+        int isRecurrent = (i < recurrentCount) ? (int)recurrent[i] : ((i + 1) % 4 != 0);
+        cfg->layers[i].attn.type = isRecurrent ? ATTENTION_DELTA : ATTENTION_SPARSE;
+    }
+    free(recurrent);
+    free(ratios);
+    if (cfg->layers[0].attn.type != ATTENTION_DELTA) cfg_fatal("qwen4 layer 0 must be linear_attention");
+
+    uint64_t* pleLayers = NULL;
+    int64_t pleLayerCount = 0;
+    gguf_meta_u64_array(g, "qwen4exp.ple.layers", &pleLayers, &pleLayerCount);
+    d->pleLayer = -1;
+    if (pleLayerCount > 0) {
+        d->pleLayer = (int)pleLayers[0];
+        d->hasEngram = 1;
+    }
+    free(pleLayers);
+    if (d->pleLayer >= 0 && d->pleLayer < d->layerCount) cfg->layers[d->pleLayer].hasPle = 1;
+
+    if (d->hasEngram) {
+        d->pleNgram = (int)gguf_meta_int_arch(g, "ple.ngram_size", 3);
+        d->pleHeadsPerNgram = (int)gguf_meta_int_arch(g, "ple.heads_per_ngram", 8);
+        d->pleHeads = (d->pleNgram - 1) * d->pleHeadsPerNgram;
+        d->pleHeadDim = (int)gguf_meta_int_arch(g, "embedding_length_per_layer_input", 128);
+        d->pleEmbedDim = d->pleHeads * d->pleHeadDim;
+        d->pleConvKernel = (int)gguf_meta_int_arch(g, "ple.conv_kernel", 4);
+        d->pleConvDilation = d->pleNgram;
+        d->pleEos = (int)gguf_meta_int_arch(g, "ple.eos_token_id", 0);
+        uint64_t* offsets = NULL;
+        int64_t offsetCount = 0;
+        gguf_meta_u64_array(g, "qwen4exp.ple.head_offsets", &offsets, &offsetCount);
+        for (int i = 0; i < d->pleHeads && i < offsetCount; i++) d->pleHeadOffset[i] = (int64_t)offsets[i];
+        free(offsets);
+        uint64_t* sizes = NULL;
+        int64_t sizeCount = 0;
+        gguf_meta_u64_array(g, "qwen4exp.ple.head_vocab_sizes", &sizes, &sizeCount);
+        for (int i = 0; i < d->pleHeads && i < sizeCount; i++) d->pleHeadVocabSize[i] = (int64_t)sizes[i];
+        free(sizes);
+        uint64_t* mults = NULL;
+        int64_t multCount = 0;
+        gguf_meta_u64_array(g, "qwen4exp.ple.layer_multipliers", &mults, &multCount);
+        for (int i = 0; i < d->pleNgram && i < multCount; i++) d->pleLayerMul[i] = (int64_t)mults[i];
+        free(mults);
+        const gguf_tensor* te = gguf_find(g, "per_layer_token_embd.weight");
+        if (te != NULL && te->nDims == 2) d->ngramRows = te->dims[1];
+        if (d->ngramRows <= 0) cfg_fatal("qwen4 missing engram table");
+    }
+
+    d->tied = gguf_find(g, "output.weight") == NULL;
+    int64_t vocab = gguf_meta_arr_count(g, "tokenizer.ggml.tokens", 0);
+    if (vocab <= 0) {
+        const gguf_tensor* te = gguf_find(g, "token_embd.weight");
+        if (te != NULL && te->nDims == 2) vocab = te->dims[1];
+    }
+    d->vocab = pruned ? MODEL_VOCAB : (int)vocab;
+    if (d->vocab <= 0) cfg_fatal("invalid vocab size");
+    cfg->pruned = pruned;
+
+    int maxPos = (int)gguf_meta_int_arch(g, "context_length", 0);
+    validateDims(d);
+    deriveDims(d);
+    d->resN = d->hcCount * d->K;
+
+    char dir[512];
+    gguf_dir_of(ggufPath, dir, sizeof(dir));
+    loadQuantConfig(cfg, dir, quantConfigPath, maxCtxOverride, maxPos);
+    if (cfg->engramQ == QUANT_FP16) cfg->engramQ = QUANT_Q8_256;
+    gguf_close(g);
+}
+
 static void loadGgufConfig(model_config* cfg, const char* ggufPath, const char* quantConfigPath, int maxCtxOverride, int pruned) {
     memset(cfg, 0, sizeof(model_config));
 
     gguf g;
     if (gguf_open(&g, ggufPath, NULL, 0) != 0) cfg_fatal("cannot parse gguf");
     if (gguf_arch(&g)[0] == '\0') cfg_fatal("gguf missing general.architecture");
+    if (strcmp(gguf_arch(&g), "qwen4exp") == 0) {
+        loadQwen4GgufConfig(cfg, &g, ggufPath, quantConfigPath, maxCtxOverride, pruned);
+        return;
+    }
 
     model_dims* d = &cfg->dims;
     d->K = (int)gguf_meta_int_arch(&g, "embedding_length", 0);
@@ -308,9 +449,58 @@ static void loadPumiceConfig(model_config* cfg, const char* pumicePath, int maxC
     cfg->lmHeadQ = (QuantType)pumice_meta_int(&h, "pumice.lm_head_quant", QUANT_FP16);
     cfg->expertsVram = (int)pumice_meta_int(&h, "pumice.experts_vram", d->experts);
     cfg->pruned = (int)pumice_meta_int(&h, "pumice.pruned", 0);
+    cfg->engramQ = (QuantType)pumice_meta_int(&h, "pumice.engram_quant", QUANT_Q8_256);
+    d->arch = (int)pumice_meta_int(&h, "pumice.arch", ARCH_QWEN35);
+    d->hcCount = (int)pumice_meta_int(&h, "pumice.hc_count", 0);
+    d->hcLowrank = (int)pumice_meta_int(&h, "pumice.hc_lowrank", 0);
+    d->sharedExpertI = (int)pumice_meta_int(&h, "pumice.shared_expert_i", d->moeI);
+    d->hasEngram = (int)pumice_meta_int(&h, "pumice.has_engram", 0);
+    d->pleLayer = (int)pumice_meta_int(&h, "pumice.ple_layer", -1);
+    d->pleNgram = (int)pumice_meta_int(&h, "pumice.ple_ngram", 3);
+    d->pleHeadsPerNgram = (int)pumice_meta_int(&h, "pumice.ple_heads_per_ngram", 8);
+    d->pleHeads = (int)pumice_meta_int(&h, "pumice.ple_heads", 0);
+    d->pleHeadDim = (int)pumice_meta_int(&h, "pumice.ple_head_dim", 128);
+    d->pleEmbedDim = (int)pumice_meta_int(&h, "pumice.ple_embed_dim", 0);
+    d->pleConvKernel = (int)pumice_meta_int(&h, "pumice.ple_conv_kernel", 4);
+    d->pleConvDilation = (int)pumice_meta_int(&h, "pumice.ple_conv_dilation", d->pleNgram);
+    d->pleEos = (int)pumice_meta_int(&h, "pumice.ple_eos", 0);
+    d->ngramRows = pumice_meta_int(&h, "pumice.ngram_rows", 0);
+    d->indexerHeads = (int)pumice_meta_int(&h, "pumice.indexer_heads", 0);
+    d->indexerKvHeads = (int)pumice_meta_int(&h, "pumice.indexer_kv_heads", 1);
+    d->indexerHeadDim = (int)pumice_meta_int(&h, "pumice.indexer_head_dim", 128);
+    d->indexerBudget = (int)pumice_meta_int(&h, "pumice.indexer_budget", 2048);
+    d->indexerCompressRatio = (int)pumice_meta_int(&h, "pumice.indexer_compress_ratio", 4);
+    const pumice_tensor* pleOff = pumice_tensor_find(&h, "config.ple_head_offset");
+    const pumice_tensor* pleSz = pumice_tensor_find(&h, "config.ple_head_vocab");
+    const pumice_tensor* pleMul = pumice_tensor_find(&h, "config.ple_layer_mul");
+    if (pleOff != NULL) {
+        int64_t cnt = 0;
+        int64_t* v = (int64_t*)pumice_tensor_read(&h, pleOff, &cnt);
+        if (v != NULL) {
+            for (int i = 0; i < d->pleHeads && i < cnt / 8 && i < MODEL_MAX_PLE_HEADS; i++) d->pleHeadOffset[i] = v[i];
+            free(v);
+        }
+    }
+    if (pleSz != NULL) {
+        int64_t cnt = 0;
+        int64_t* v = (int64_t*)pumice_tensor_read(&h, pleSz, &cnt);
+        if (v != NULL) {
+            for (int i = 0; i < d->pleHeads && i < cnt / 8 && i < MODEL_MAX_PLE_HEADS; i++) d->pleHeadVocabSize[i] = v[i];
+            free(v);
+        }
+    }
+    if (pleMul != NULL) {
+        int64_t cnt = 0;
+        int64_t* v = (int64_t*)pumice_tensor_read(&h, pleMul, &cnt);
+        if (v != NULL) {
+            for (int i = 0; i < d->pleNgram && i < cnt / 8; i++) d->pleLayerMul[i] = v[i];
+            free(v);
+        }
+    }
 
     validateDims(d);
     deriveDims(d);
+    d->resN = d->hcCount > 0 ? d->hcCount * d->K : d->K;
 
     const pumice_tensor* lt = pumice_tensor_find(&h, "config.layer_type");
     const pumice_tensor* la = pumice_tensor_find(&h, "config.layer_attn_quant");
@@ -329,6 +519,7 @@ static void loadPumiceConfig(model_config* cfg, const char* pumicePath, int maxC
         cfg->layers[i].attn.q = (QuantType)aq[i];
         cfg->layers[i].ffn.type = d->experts > 0 ? FFN_MOE : FFN_SWIGLU;
         cfg->layers[i].ffn.q = (QuantType)fq[i];
+        cfg->layers[i].hasPle = (i == d->pleLayer) ? 1 : 0;
     }
     free(types);
     free(aq);

@@ -1,0 +1,148 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_EXT_shader_8bit_storage : require
+#define TS 64
+#define LOOPS 4
+#define HEAD_DIM 256
+#define NEG_INF -1e30
+#define MAXC 1024
+
+layout(local_size_x = TS, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc { uint maxCtx; uint kvHeads; uint kvRows; uint gqa; uint headDim; } param;
+
+layout(set = 0, binding = 0) readonly buffer keyBuffer { uint8_t key[]; };
+layout(set = 0, binding = 1) readonly buffer valueBuffer { uint8_t value[]; };
+layout(set = 0, binding = 2) readonly buffer queryBuffer { vec4 query[]; };
+layout(set = 0, binding = 3) readonly buffer kScaleBuffer { float kscale[]; };
+layout(set = 0, binding = 4) readonly buffer kZeroBuffer { float kzero[]; };
+layout(set = 0, binding = 5) readonly buffer vScaleBuffer { float vscale[]; };
+layout(set = 0, binding = 6) readonly buffer vZeroBuffer { float vzero[]; };
+layout(set = 0, binding = 7) writeonly buffer PartialBuffer { float P[]; };
+layout(set = 0, binding = 8) readonly buffer PositionBuffer { uint position[]; };
+layout(set = 0, binding = 9) readonly buffer MaskBuffer { uint mask[]; };
+
+shared vec4 q_shared[HEAD_DIM / 4];
+shared float p_sh[TS];
+shared float red_sh[TS];
+shared float ks_s[TS];
+shared float kz_s[TS];
+shared float vs_s[TS];
+shared float vz_s[TS];
+
+float wgMax(float v) {
+    uint lane = gl_LocalInvocationID.x;
+    red_sh[lane] = v;
+    barrier();
+    for (uint stride = TS / 2u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) red_sh[lane] = max(red_sh[lane], red_sh[lane + stride]);
+        barrier();
+    }
+    float r = red_sh[0];
+    barrier();
+    return r;
+}
+
+float wgAdd(float v) {
+    uint lane = gl_LocalInvocationID.x;
+    red_sh[lane] = v;
+    barrier();
+    for (uint stride = TS / 2u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) red_sh[lane] += red_sh[lane + stride];
+        barrier();
+    }
+    float r = red_sh[0];
+    barrier();
+    return r;
+}
+
+void main() {
+    uint KV_HEADS = param.kvHeads;
+    uint HEADS = param.gqa * KV_HEADS;
+    uint KV_TOTAL_ROWS = param.kvRows;
+    uint MAXCTX = param.maxCtx;
+    uint ACC_BASE = MAXC * HEADS * 2;
+    uint lane = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x;
+    uint c = gl_WorkGroupID.y;
+    uint kv_block_id = h / param.gqa;
+    uint kv_row_base = kv_block_id * HEAD_DIM;
+    uint context = position[0] + 1u;
+    uint num_tiles = (context + TS - 1u) / TS;
+
+    uint start_tile = c * LOOPS;
+
+    if (start_tile >= num_tiles) {
+        uint ml = c * HEADS + h;
+        P[ml * 2] = NEG_INF;
+        P[ml * 2 + 1] = 0.0;
+        uint ab = ACC_BASE + ml * HEAD_DIM + lane * 4;
+        P[ab] = 0.0; P[ab+1] = 0.0; P[ab+2] = 0.0; P[ab+3] = 0.0;
+        return;
+    }
+
+    q_shared[lane] = query[h * (HEAD_DIM / 4) + lane];
+    barrier();
+
+    float m_prev = NEG_INF;
+    float l_prev = 0.0;
+    vec4 acc = vec4(0.0);
+
+    uint end_tile = min(start_tile + LOOPS, num_tiles);
+    for (uint t = start_tile; t < end_tile; t++) {
+        uint s = t * TS + lane;
+        bool selected = (s < context) && ((mask[s >> 5] >> (s & 31u)) & 1u) != 0u;
+        float score = NEG_INF;
+        if (s < context) {
+            ks_s[lane] = kscale[kv_block_id * MAXCTX + s];
+            kz_s[lane] = kzero[kv_block_id * MAXCTX + s];
+            vs_s[lane] = vscale[kv_block_id * MAXCTX + s];
+            vz_s[lane] = vzero[kv_block_id * MAXCTX + s];
+        }
+        if (selected) score = 0.0;
+        barrier();
+
+        if (selected) {
+            float ks = ks_s[lane];
+            float kz = kz_s[lane];
+            uint base = kv_row_base * MAXCTX + s;
+            vec4 score4 = vec4(0.0);
+            for (uint d = 0; d < HEAD_DIM / 4; d++) {
+                uint b = base + d * 4 * MAXCTX;
+                uvec4 kb = uvec4(uint(key[b]), uint(key[b + MAXCTX]), uint(key[b + 2 * MAXCTX]), uint(key[b + 3 * MAXCTX]));
+                vec4 kv = vec4(kb) * ks - kz;
+                score4 += q_shared[d] * kv;
+            }
+            score = score4.x + score4.y + score4.z + score4.w;
+        }
+
+        float tile_max = wgMax(score);
+        float m_next = tile_max > m_prev ? tile_max : m_prev;
+        bool valid = m_next > NEG_INF * 0.5;
+        float alpha = (valid && m_prev > NEG_INF * 0.5) ? exp(m_prev - m_next) : (valid ? 0.0 : 1.0);
+        float p = (valid && score > NEG_INF * 0.5) ? exp(score - m_next) : 0.0;
+        l_prev = l_prev * alpha + wgAdd(p);
+        acc *= alpha;
+        m_prev = m_next;
+
+        p_sh[lane] = p;
+        barrier();
+
+        uint db = kv_row_base + lane * 4;
+        uint cnt = min(context - t * TS, TS);
+        for (uint i = 0; i < cnt; i++) {
+            uint b = (t * TS + i) * KV_TOTAL_ROWS + db;
+            uvec4 vb = uvec4(uint(value[b]), uint(value[b+1]), uint(value[b+2]), uint(value[b+3]));
+            vec4 v = vec4(vb) * vs_s[i] - vz_s[i];
+            acc += p_sh[i] * v;
+        }
+        barrier();
+    }
+
+    uint ml = c * HEADS + h;
+    P[ml * 2] = m_prev;
+    P[ml * 2 + 1] = l_prev;
+    uint ab = ACC_BASE + ml * HEAD_DIM + lane * 4;
+    P[ab] = acc.x; P[ab+1] = acc.y; P[ab+2] = acc.z; P[ab+3] = acc.w;
+}

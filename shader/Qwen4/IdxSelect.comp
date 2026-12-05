@@ -1,0 +1,46 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint M; uint basePos; uint usePos; uint maxGroups; uint budget; uint words; uint maxCtx; } p;
+
+layout(set = 0, binding = 0) readonly buffer Scores { float sc[]; };
+layout(set = 0, binding = 1) buffer Mask { uint mask[]; };
+layout(set = 0, binding = 2) readonly buffer Pos { uint position[]; };
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint pos = (p.usePos != 0u) ? position[0] : (p.basePos + row);
+    if (pos >= p.maxCtx) pos = p.maxCtx - 1u;
+    uint complete = (pos + 1u) / 4u;
+    if (complete > p.maxGroups) complete = p.maxGroups;
+    uint budgetGroups = p.budget / 4u;
+    uint mrow = row * p.words;
+
+    for (uint w = tid; w < p.words; w += 256u) mask[mrow + w] = 0u;
+    barrier();
+
+    for (uint g = tid; g < complete; g += 256u) {
+        float sg = sc[row * p.maxGroups + g];
+        uint rank = 0u;
+        for (uint gg = 0u; gg < complete; gg++) {
+            float so = sc[row * p.maxGroups + gg];
+            if (so > sg || (so == sg && gg < g)) rank++;
+        }
+        if (rank < budgetGroups) {
+            uint t0 = g * 4u;
+            for (uint j = 0u; j < 4u; j++) {
+                uint tok = t0 + j;
+                atomicOr(mask[mrow + (tok >> 5)], 1u << (tok & 31u));
+            }
+        }
+    }
+    barrier();
+
+    if (tid == 0u) {
+        for (uint tok = complete * 4u; tok <= pos; tok++) {
+            atomicOr(mask[mrow + (tok >> 5)], 1u << (tok & 31u));
+        }
+    }
+}

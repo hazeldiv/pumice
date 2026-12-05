@@ -24,6 +24,7 @@ export interface LoadPayload {
   prefillChunk: number;
   embed: Quant;
   lmHead: Quant;
+  engram?: Quant;
   expertsVram: number;
   kvRamBudget: number;
   kvDiskBudget: number;

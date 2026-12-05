@@ -1,0 +1,35 @@
+#version 450
+#define HD 128
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint M; uint basePos; uint usePos; uint maxGroups; uint heads; } p;
+
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer KCache { float kc[]; };
+layout(set = 0, binding = 2) writeonly buffer Scores { float sc[]; };
+layout(set = 0, binding = 3) readonly buffer Pos { uint position[]; };
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint pos = (p.usePos != 0u) ? position[0] : (p.basePos + row);
+    uint complete = (pos + 1u) / 4u;
+    if (complete > p.maxGroups) complete = p.maxGroups;
+    uint qbase = row * (p.heads * HD);
+    for (uint g = tid; g < complete; g += 256u) {
+        float total = 0.0;
+        for (uint h = 0u; h < p.heads; h++) {
+            uint qb = qbase + h * HD;
+            uint kb = g * HD;
+            float acc = 0.0;
+            for (uint d = 0u; d < HD; d += 4u) {
+                vec4 qv = vec4(q[qb + d], q[qb + d + 1u], q[qb + d + 2u], q[qb + d + 3u]);
+                vec4 kv = vec4(kc[kb + d], kc[kb + d + 1u], kc[kb + d + 2u], kc[kb + d + 3u]);
+                acc += dot(qv, kv);
+            }
+            total += max(acc, 0.0);
+        }
+        sc[row * p.maxGroups + g] = total * 0.08838834764831845;
+    }
+}
