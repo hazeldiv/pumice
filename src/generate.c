@@ -522,8 +522,21 @@ static void buildDelta(generator* g, operation* ops, int* n, int L, int gemm, in
         int pushDn[] = {m, d->nV, d->nQk, realM, act};
         addOp(ops, n, "GatedDeltaNet-GEMM.spv", L, dnBufs, 11, pushDn, 5, d->nV, 1);
     } else {
-        int pushDn[] = {d->nV, d->nQk, d->dim, act};
-        addOp(ops, n, "GatedDeltaNet.spv", L, dnBufs, 11, pushDn, 4, d->nV, 1);
+        int rpb = getenv("PUMICE_GDN_RPB") != NULL ? atoi(getenv("PUMICE_GDN_RPB")) : (isQ4arch(g) ? 16 : 0);
+        if (rpb > 0 && rpb < d->dim) {
+            int blocks = (d->dim + rpb - 1) / rpb;
+            buffer sBufs[12];
+            for (int b = 0; b < 11; b++) sBufs[b] = dnBufs[b];
+            sBufs[11] = st->gdnNormSum;
+            int pushDn[] = {d->nV, d->nQk, d->dim, act, rpb, blocks};
+            addOp(ops, n, "GatedDeltaNet-Split.spv", L, sBufs, 12, pushDn, 6, d->nV, blocks);
+            buffer nBufs[4] = {st->yGated, st->zProj, w->attnNorm[L], st->gdnNormSum};
+            int pushN[] = {d->nV, d->dim, blocks, act};
+            addOp(ops, n, "GatedDeltaNet-Norm.spv", L, nBufs, 4, pushN, 4, (d->nV * d->dim + 255) / 256, 1);
+        } else {
+            int pushDn[] = {d->nV, d->nQk, d->dim, act};
+            addOp(ops, n, "GatedDeltaNet.spv", L, dnBufs, 11, pushDn, 4, d->nV, 1);
+        }
     }
 
     addGemmAdd(g, ops, n, L, &w->out[L], st->yGated, st->h, res, q, m);
@@ -536,17 +549,32 @@ static void buildMoe(generator* g, operation* ops, int* n, int L, int m, buffer 
     int slots = d->expertsPerTok + 1;
     QuantType eq = quant_is_q4(g->spec->layers[L].ffn.q) ? g->spec->layers[L].ffn.q : QUANT_Q4_256;
 
-    buffer rtBufs[8];
-    rtBufs[0] = st->h;
-    rtBufs[1] = w->gammaF[L];
-    rtBufs[2] = w->router[L];
-    rtBufs[3] = w->sharedGate[L];
-    rtBufs[4] = st->moeIds;
-    rtBufs[5] = st->moeWeights;
-    rtBufs[6] = st->moeSharedW;
-    rtBufs[7] = st->moeXn;
-    int pushR[] = {m, d->experts, d->K, slots, isQ4arch(g) ? 0 : 1};
-    addOp(ops, n, "Router-TopK.spv", L, rtBufs, 8, pushR, 5, m, 1);
+    if (isQ4arch(g) && m == 1) {
+        int chunks = 32;
+        int step = ((d->K + chunks - 1) / chunks + 7) / 8 * 8;
+        chunks = (d->K + step - 1) / step;
+        buffer lBufs[3] = {st->h, w->router[L], st->gemvPartial};
+        int lPush[3] = {d->experts, d->K, chunks};
+        addOp(ops, n, "Router-Logits-SplitK.spv", L, lBufs, 3, lPush, 3, chunks, 1);
+        buffer sBufs[2] = {st->gemvPartial, st->moeLogits};
+        int sPush[2] = {d->experts, chunks};
+        addOp(ops, n, "Reduce-Sum.spv", L, sBufs, 2, sPush, 2, (d->experts + 255) / 256, 1);
+        buffer fBufs[7] = {st->moeLogits, st->h, w->sharedGate[L], st->moeIds, st->moeWeights, st->moeSharedW, st->moeXn};
+        int fPush[3] = {d->experts, d->K, slots};
+        addOp(ops, n, "Router-Finalize-Q4.spv", L, fBufs, 7, fPush, 3, 1, 1);
+    } else {
+        buffer rtBufs[8];
+        rtBufs[0] = st->h;
+        rtBufs[1] = w->gammaF[L];
+        rtBufs[2] = w->router[L];
+        rtBufs[3] = w->sharedGate[L];
+        rtBufs[4] = st->moeIds;
+        rtBufs[5] = st->moeWeights;
+        rtBufs[6] = st->moeSharedW;
+        rtBufs[7] = st->moeXn;
+        int pushR[] = {m, d->experts, d->K, slots, isQ4arch(g) ? 0 : 1};
+        addOp(ops, n, "Router-TopK.spv", L, rtBufs, 8, pushR, 5, m, 1);
+    }
 
     buffer guBufs[7];
     guBufs[0] = st->moeXn;
@@ -603,23 +631,33 @@ static void buildLmHead(generator* g, operation* ops, int* n, buffer* input, int
     model_weights* w = &g->w;
     const model_dims* d = g->dims;
     int q4 = (d->arch == ARCH_QWEN4);
+    int lmq8 = q4 && w->lmHeadQuant != QUANT_FP16;
+    buffer lmW = lmq8 ? w->lmHeadT.data : w->lmHead;
     if (g->sampling) {
-        if (q4) {
-            buffer lmBufs[] = {*input, w->lmHead, st->logits};
+        if (lmq8) {
+            buffer lmBufs[] = {*input, lmW, st->logits, w->lmHeadT.scale};
+            int pushL[] = {1, g->vocab, d->K};
+            addOp(ops, n, "LMHead-GEMV-Plain-Q8.spv", -1, lmBufs, 4, pushL, 3, (g->vocab + 255) / 256, 1);
+        } else if (q4) {
+            buffer lmBufs[] = {*input, lmW, st->logits};
             int pushL[] = {1, g->vocab, d->K};
             addOp(ops, n, "LMHead-GEMV-Plain-Q16.spv", -1, lmBufs, 3, pushL, 3, (g->vocab + 255) / 256, 1);
         } else {
-            buffer lmBufs[] = {*input, w->lmHead, st->logits, w->gammaFinal};
+            buffer lmBufs[] = {*input, lmW, st->logits, w->gammaFinal};
             int pushL[] = {1, g->vocab, d->K};
             addOp(ops, n, "LMHead-GEMV-Q16.spv", -1, lmBufs, 4, pushL, 3, (g->vocab + 255) / 256, 1);
         }
     } else {
-        if (q4) {
-            buffer lmBufs[] = {*input, w->lmHead, st->maxValue, st->maxIndex};
+        if (lmq8) {
+            buffer lmBufs[] = {*input, lmW, st->maxValue, st->maxIndex, w->lmHeadT.scale};
+            int pushL[] = {1, g->vocab, d->K};
+            addOp(ops, n, "LMHead-GEMV-ArgMax-Plain-Q8.spv", -1, lmBufs, 5, pushL, 3, (g->vocab + 255) / 256, 1);
+        } else if (q4) {
+            buffer lmBufs[] = {*input, lmW, st->maxValue, st->maxIndex};
             int pushL[] = {1, g->vocab, d->K};
             addOp(ops, n, "LMHead-GEMV-ArgMax-Plain-Q16.spv", -1, lmBufs, 4, pushL, 3, (g->vocab + 255) / 256, 1);
         } else {
-            buffer lmBufs[] = {*input, w->lmHead, st->maxValue, st->maxIndex, w->gammaFinal};
+            buffer lmBufs[] = {*input, lmW, st->maxValue, st->maxIndex, w->gammaFinal};
             int pushL[] = {1, g->vocab, d->K};
             addOp(ops, n, "LMHead-GEMV-ArgMax-Q16.spv", -1, lmBufs, 5, pushL, 3, (g->vocab + 255) / 256, 1);
         }
@@ -676,7 +714,26 @@ static void addDecodeEmbedLinearProj(generator* g, operation* ops, int* n) {
 }
 
 static void addMatVec(generator* g, operation* ops, int* n, buffer x, buffer wt, buffer out, int K, int N, int m) {
-    (void)g;
+    if (m == 1 && N <= 512) {
+        int xg = (N + 255) / 256;
+        int chunks = 64 / xg;
+        if (chunks < 1) chunks = 1;
+        int step = ((K + chunks - 1) / chunks + 7) / 8 * 8;
+        chunks = (K + step - 1) / step;
+        if (chunks < 2) {
+            buffer bufs[3] = {x, wt, out};
+            int push[2] = {K, N};
+            addOp(ops, n, "MatVec-FP16.spv", -1, bufs, 3, push, 2, xg, m);
+            return;
+        }
+        buffer sbufs[3] = {x, wt, g->st.gemvPartial};
+        int spush[3] = {K, N, chunks};
+        addOp(ops, n, "MatVec-FP16-SplitK.spv", -1, sbufs, 3, spush, 3, xg, chunks);
+        buffer rbufs[2] = {g->st.gemvPartial, out};
+        int rpush[2] = {N, chunks};
+        addOp(ops, n, "Reduce-Sum.spv", -1, rbufs, 2, rpush, 2, (N + 255) / 256, 1);
+        return;
+    }
     buffer bufs[3] = {x, wt, out};
     int push[2] = {K, N};
     addOp(ops, n, "MatVec-FP16.spv", -1, bufs, 3, push, 2, (N + 255) / 256, m);
@@ -694,6 +751,44 @@ static void addHcUp(generator* g, operation* ops, int* n, buffer d, buffer wt, b
     buffer bufs[3] = {d, wt, out};
     int push[5] = {K, N, hc, dOff, dStride};
     addOp(ops, n, "HcUp.spv", -1, bufs, 3, push, 5, (N + 255) / 256, m);
+}
+
+static void addHcDown(generator* g, operation* ops, int* n, buffer x, const tensor* wt, buffer out, int K, int N, int m) {
+    if (wt->q != QUANT_FP16) {
+        if (m == 1 && N <= 512) {
+            int xg = (N + 255) / 256;
+            int maxChunks = (int)((int64_t)4 * K / N);
+            int chunks = 64 / xg;
+            if (chunks < 1) chunks = 1;
+            if (chunks > maxChunks) chunks = maxChunks;
+            int step = ((K + chunks - 1) / chunks + 15) / 16 * 16;
+            chunks = (K + step - 1) / step;
+            if (chunks >= 2) {
+                buffer sbufs[4] = {x, wt->data, g->st.gemvPartial, wt->scale};
+                int spush[3] = {K, N, chunks};
+                addOp(ops, n, "MatVec-Q8-SplitK.spv", -1, sbufs, 4, spush, 3, xg, chunks);
+                buffer rbufs[2] = {g->st.gemvPartial, out};
+                int rpush[2] = {N, chunks};
+                addOp(ops, n, "Reduce-Sum.spv", -1, rbufs, 2, rpush, 2, (N + 255) / 256, 1);
+                return;
+            }
+        }
+        buffer bufs[4] = {x, wt->data, out, wt->scale};
+        int push[2] = {K, N};
+        addOp(ops, n, "MatVec-Q8.spv", -1, bufs, 4, push, 2, (N + 255) / 256, m);
+        return;
+    }
+    addMatVec(g, ops, n, x, wt->data, out, K, N, m);
+}
+
+static void addHcUpAny(generator* g, operation* ops, int* n, buffer d, const tensor* wt, buffer out, int K, int N, int hc, int dOff, int dStride, int m) {
+    if (wt->q != QUANT_FP16) {
+        buffer bufs[4] = {d, wt->data, out, wt->scale};
+        int push[5] = {K, N, hc, dOff, dStride};
+        addOp(ops, n, "HcUp-Q8.spv", -1, bufs, 4, push, 5, (N + 255) / 256, m);
+        return;
+    }
+    addHcUp(g, ops, n, d, wt->data, out, K, N, hc, dOff, dStride, m);
 }
 
 static void addHcCombine(generator* g, operation* ops, int* n, buffer mix, buffer normed, buffer down, buffer mixed, buffer inj, int K, int hc, int lowrank, int injOff, int m) {
@@ -732,6 +827,30 @@ static void addCopy(generator* g, operation* ops, int* n, buffer src, buffer dst
 }
 
 static void addIdxProj(generator* g, operation* ops, int* n, buffer x, buffer w, buffer o, int m, int K, int N, int outOff, int usePos) {
+    if (m == 1 && N <= 1024) {
+        int xg = (N + 255) / 256;
+        int maxChunks = (int)((int64_t)4 * K / N);
+        int chunks = 64 / xg;
+        if (chunks < 1) chunks = 1;
+        if (chunks > maxChunks) chunks = maxChunks;
+        int step = ((K + chunks - 1) / chunks + 7) / 8 * 8;
+        chunks = (K + step - 1) / step;
+        if (chunks >= 2) {
+            buffer sbufs[3] = {x, w, g->st.gemvPartial};
+            int spush[3] = {K, N, chunks};
+            addOp(ops, n, "MatVec-FP16-SplitK.spv", -1, sbufs, 3, spush, 3, xg, chunks);
+            if (usePos) {
+                buffer rbufs[3] = {g->st.gemvPartial, o, g->st.position};
+                int rpush[2] = {N, chunks};
+                addOp(ops, n, "Reduce-Sum-Pos.spv", -1, rbufs, 3, rpush, 2, (N + 255) / 256, 1);
+            } else {
+                buffer rbufs[2] = {g->st.gemvPartial, o};
+                int rpush[2] = {N, chunks};
+                addOp(ops, n, "Reduce-Sum.spv", -1, rbufs, 2, rpush, 2, (N + 255) / 256, 1);
+            }
+            return;
+        }
+    }
     buffer bufs[4] = {x, w, o, g->st.position};
     int push[6] = {m, K, N, outOff, usePos, g->dims->maxCtx};
     addOp(ops, n, "IdxProj.spv", -1, bufs, 4, push, 6, (N + 255) / 256, m);
@@ -777,8 +896,8 @@ static void buildHcRead(generator* g, operation* ops, int* n, hyper_conn* hc, in
     int dOff = injectFirst ? d->hcCount : 0;
     int injOff = injectFirst ? 0 : d->hcLowrank;
     addGroupNorm(g, ops, n, st->resid, hc->norm, st->hcNormed, d->resN, d->K, m);
-    addMatVec(g, ops, n, st->hcNormed, hc->downInject.data, st->hcDown, d->resN, d->hcLowrank + d->hcCount, m);
-    addHcUp(g, ops, n, st->hcDown, hc->up.data, st->hcMix, d->hcLowrank, d->resN, d->hcCount, dOff, d->hcLowrank + d->hcCount, m);
+    addHcDown(g, ops, n, st->hcNormed, &hc->downInject, st->hcDown, d->resN, d->hcLowrank + d->hcCount, m);
+    addHcUpAny(g, ops, n, st->hcDown, &hc->up, st->hcMix, d->hcLowrank, d->resN, d->hcCount, dOff, d->hcLowrank + d->hcCount, m);
     addHcCombine(g, ops, n, st->hcMix, st->hcNormed, st->hcDown, st->h, st->hcInj, d->K, d->hcCount, d->hcLowrank, injOff, m);
 }
 
@@ -820,8 +939,8 @@ static void buildFinalMix(generator* g, operation* ops, int* n, int m) {
     model_weights* w = &g->w;
     const model_dims* d = g->dims;
     addGroupNorm(g, ops, n, st->resid, w->hcFinal.norm, st->hcNormed, d->resN, d->K, m);
-    addMatVec(g, ops, n, st->hcNormed, w->hcFinal.downInject.data, st->hcDown, d->resN, d->hcLowrank, m);
-    addHcUp(g, ops, n, st->hcDown, w->hcFinal.up.data, st->hcMix, d->hcLowrank, d->resN, d->hcCount, 0, d->hcLowrank, m);
+    addHcDown(g, ops, n, st->hcNormed, &w->hcFinal.downInject, st->hcDown, d->resN, d->hcLowrank, m);
+    addHcUpAny(g, ops, n, st->hcDown, &w->hcFinal.up, st->hcMix, d->hcLowrank, d->resN, d->hcCount, 0, d->hcLowrank, m);
     addHcMixOnly(g, ops, n, st->hcMix, st->hcNormed, st->hcMixed, d->K, d->hcCount, m);
 }
 

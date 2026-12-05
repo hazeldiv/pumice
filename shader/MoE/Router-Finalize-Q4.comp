@@ -1,0 +1,102 @@
+#version 450
+#define TS 256
+#define TOPK 8
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = TS, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint N; uint K; uint slots; } dims;
+
+layout(set = 0, binding = 0) readonly restrict buffer Logits { float logits[]; };
+layout(set = 0, binding = 1) readonly restrict buffer Act { vec4 x[]; };
+layout(set = 0, binding = 2) readonly restrict buffer SharedGateW { uvec4 sgw[]; };
+layout(set = 0, binding = 3) writeonly restrict buffer Ids { uint ids[]; };
+layout(set = 0, binding = 4) writeonly restrict buffer Weights { float weights[]; };
+layout(set = 0, binding = 5) writeonly restrict buffer SharedW { float sharedW[]; };
+layout(set = 0, binding = 6) writeonly restrict buffer Xn { vec4 xn[]; };
+
+shared float probs[256];
+shared float sgPart[256];
+shared float avail[256];
+shared float redV[256];
+shared uint redI[256];
+
+void main() {
+    uint e = gl_LocalInvocationID.x;
+    uint kvec = dims.K / 4;
+
+    if (e < dims.N) probs[e] = logits[e];
+
+    float sg = 0.0;
+    for (uint g = e; g < dims.K / 8; g += TS) {
+        uvec4 raw = sgw[g];
+        sg += dot(x[g * 2], vec4(unpackHalf2x16(raw.x), unpackHalf2x16(raw.y)));
+        sg += dot(x[g * 2 + 1], vec4(unpackHalf2x16(raw.z), unpackHalf2x16(raw.w)));
+    }
+    sgPart[e] = sg;
+
+    for (uint i = e; i < kvec; i += TS) xn[i] = x[i];
+    barrier();
+
+    if (e == 0) {
+        float total = 0.0;
+        for (uint i = 0; i < TS; i++) total += sgPart[i];
+        sharedW[0] = 1.0 / (1.0 + exp(-total));
+    }
+
+    redV[e] = (e < dims.N) ? probs[e] : -1e30;
+    redI[e] = e;
+    barrier();
+    for (uint stride = TS / 2u; stride > 0u; stride >>= 1u) {
+        if (e < stride) {
+            float ov = redV[e + stride];
+            uint oi = redI[e + stride];
+            if (ov > redV[e] || (ov == redV[e] && oi < redI[e])) {
+                redV[e] = ov;
+                redI[e] = oi;
+            }
+        }
+        barrier();
+    }
+
+    float mx = redV[0];
+    if (e < dims.N) probs[e] = exp(probs[e] - mx);
+    barrier();
+
+    avail[e] = (e < dims.N) ? probs[e] : -1e30;
+    barrier();
+    float selV[TOPK];
+    for (uint s = 0; s < TOPK; s++) {
+        redV[e] = avail[e];
+        redI[e] = e;
+        barrier();
+        for (uint stride = TS / 2u; stride > 0u; stride >>= 1u) {
+            if (e < stride) {
+                float ov = redV[e + stride];
+                uint oi = redI[e + stride];
+                if (ov > redV[e] || (ov == redV[e] && oi < redI[e])) {
+                    redV[e] = ov;
+                    redI[e] = oi;
+                }
+            }
+            barrier();
+        }
+        if (e == 0) {
+            ids[s] = redI[0];
+            selV[s] = redV[0];
+        }
+        uint win = redI[0];
+        barrier();
+        if (e == win) avail[e] = -1e30;
+        barrier();
+    }
+
+    if (e == 0) {
+        float selSum = 0.0;
+        for (uint s = 0; s < TOPK; s++) selSum += selV[s];
+        for (uint s = 0; s < TOPK; s++) weights[s] = selV[s] / selSum;
+    }
+}

@@ -46,6 +46,8 @@ typedef struct model_weights {
     buffer theta;
     buffer embed;
     buffer lmHead;
+    tensor lmHeadT;
+    int lmHeadQuant;
     buffer gammaFinal;
     buffer* gammaIn;
     buffer* gammaF;

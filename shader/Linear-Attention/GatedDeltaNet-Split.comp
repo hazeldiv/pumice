@@ -1,0 +1,138 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#define TS 256
+#define HEAD_DIM 128
+
+layout(local_size_x = TS, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Dimensions {
+    uint v_heads;
+    uint qk_heads;
+    uint head_dim;
+    uint act;
+    uint rowsPerBlock;
+    uint blocks;
+} param;
+
+layout(set = 0, binding = 0) readonly buffer QBuffer { float Q[]; };
+layout(set = 0, binding = 1) readonly buffer KBuffer { float K[]; };
+layout(set = 0, binding = 2) readonly buffer VBuffer { float V[]; };
+layout(set = 0, binding = 3) readonly buffer ARawBuffer { float aRaw[]; };
+layout(set = 0, binding = 4) readonly buffer BRawBuffer { float bRaw[]; };
+layout(set = 0, binding = 5) buffer StateBuffer { vec4 S[]; };
+layout(set = 0, binding = 6) buffer YGatedBuffer { float yGated[]; };
+layout(set = 0, binding = 7) readonly restrict buffer ZBuffer { float z[]; };
+layout(set = 0, binding = 8) readonly restrict buffer WeightBuffer { float wnorm[]; };
+layout(set = 0, binding = 9) readonly restrict buffer ALogBuffer { float aLog[]; };
+layout(set = 0, binding = 10) readonly restrict buffer DtBiasBuffer { float dtBias[]; };
+layout(set = 0, binding = 11) writeonly buffer NormSumBuffer { float normSum[]; };
+
+shared vec4 k4[HEAD_DIM / 4];
+shared vec4 q4[HEAD_DIM / 4];
+shared float wave_kq[(TS + 31) / 32];
+shared float pairV[TS];
+shared float pairY[TS];
+shared float k_inv;
+shared float q_inv;
+shared float kq_dot_sh;
+shared float alpha_sh;
+shared float beta_sh;
+
+void main() {
+    uint DIM = param.head_dim;
+    uint i = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x;
+    uint rb = gl_WorkGroupID.y;
+    uint qk = h * param.qk_heads / param.v_heads;
+    uint rl = i >> 1;
+    uint r = rb * param.rowsPerBlock + rl;
+    uint hlf = i & 1u;
+    bool live = (rl < param.rowsPerBlock) && (r < DIM);
+
+    if (i < DIM / 4) {
+        uint b = qk * DIM + i * 4;
+        k4[i] = vec4(K[b], K[b+1], K[b+2], K[b+3]);
+        q4[i] = vec4(Q[b], Q[b+1], Q[b+2], Q[b+3]);
+    }
+    barrier();
+
+    if (i == 0u) {
+        float ksum = 0.0;
+        float qsum = 0.0;
+        for (uint j = 0; j < DIM / 4; j++) {
+            ksum += dot(k4[j], k4[j]);
+            qsum += dot(q4[j], q4[j]);
+        }
+        k_inv = inversesqrt(ksum + 1e-6);
+        q_inv = inversesqrt(qsum + 1e-6) * (1.0 / sqrt(float(DIM)));
+    }
+    barrier();
+    if (i < DIM / 4) {
+        k4[i] = k4[i] * k_inv;
+        q4[i] = q4[i] * q_inv;
+    }
+    barrier();
+
+    if (i == 0u) {
+        float kq = 0.0;
+        for (uint j = 0; j < DIM / 4; j++) kq += dot(k4[j], q4[j]);
+        kq_dot_sh = kq;
+        float g = -exp(aLog[h]) * log(1.0 + exp(aRaw[h] + dtBias[h]));
+        alpha_sh = exp(g);
+        beta_sh = 1.0 / (1.0 + exp(-bRaw[h]));
+    }
+    barrier();
+
+    float alpha = alpha_sh;
+    float beta = beta_sh;
+    float kq_dot = kq_dot_sh;
+
+    float y = 0.0;
+    if (live) {
+        float vv = V[h * DIM + r];
+        uint base4 = h * (DIM * DIM / 4) + r * (DIM / 4) + hlf * (DIM / 8);
+        vec4 vhA = vec4(0.0), vhB = vec4(0.0);
+        vec4 yA = vec4(0.0), yB = vec4(0.0);
+        for (uint j = 0; j < DIM / 8; j += 2) {
+            vec4 s0 = S[base4 + j];
+            vec4 s1 = S[base4 + j + 1];
+            vhA += s0 * k4[hlf * (DIM / 8) + j];
+            vhB += s1 * k4[hlf * (DIM / 8) + j + 1];
+            yA += s0 * q4[hlf * (DIM / 8) + j];
+            yB += s1 * q4[hlf * (DIM / 8) + j + 1];
+        }
+        vec4 vh4 = vhA + vhB;
+        vec4 y4 = yA + yB;
+        pairV[i] = vh4.x + vh4.y + vh4.z + vh4.w;
+        pairY[i] = y4.x + y4.y + y4.z + y4.w;
+    } else {
+        pairV[i] = 0.0;
+        pairY[i] = 0.0;
+    }
+    barrier();
+
+    if (live) {
+        float vv = V[h * DIM + r];
+        float vhat = pairV[i] + pairV[i ^ 1u];
+        float y0 = pairY[i] + pairY[i ^ 1u];
+        float delta = vv - alpha * vhat;
+        float bd = beta * delta;
+        uint base4 = h * (DIM * DIM / 4) + r * (DIM / 4) + hlf * (DIM / 8);
+        for (uint j = 0; j < DIM / 8; j++) {
+            S[base4 + j] = alpha * S[base4 + j] + bd * k4[hlf * (DIM / 8) + j];
+        }
+        y = alpha * y0 + beta * delta * kq_dot;
+        if (hlf == 0u) yGated[h * DIM + r] = y;
+    }
+
+    float sy = (live && hlf == 0u) ? y * y : 0.0;
+    float sysum = subgroupAdd(sy);
+    if (subgroupElect()) wave_kq[gl_SubgroupID] = sysum;
+    barrier();
+    if (i == 0u) {
+        float total = 0.0;
+        for (uint w = 0; w < gl_NumSubgroups; w++) total += wave_kq[w];
+        normSum[h * param.blocks + rb] = total;
+    }
+}

@@ -1,0 +1,76 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define TS 256
+#define vec 4
+#define QBLOCK 256
+layout(constant_id = 0) const int d_model = 4096;
+
+layout(local_size_x = TS, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Dimensions {
+    uint M;
+    uint N;
+    uint K;
+} dims;
+
+layout(set = 0, binding = 0) readonly restrict buffer MatrixA { vec4 A[]; };
+layout(set = 0, binding = 1) readonly restrict buffer MatrixB { uvec4 B[]; };
+layout(set = 0, binding = 2) writeonly restrict buffer MaxValueBuffer { float maxValue[]; };
+layout(set = 0, binding = 3) writeonly restrict buffer MaxIndexBuffer { uint maxIndex[]; };
+layout(set = 0, binding = 4) readonly restrict buffer MatrixD { float16_t scale[]; };
+
+shared vec4 cache[d_model/vec];
+shared float redValue[TS];
+shared uint redIndex[TS];
+
+vec4 unpackInt8x4(uint p) {
+    return vec4(ivec4(bitfieldExtract(int(p), 0, 8), bitfieldExtract(int(p), 8, 8),
+                      bitfieldExtract(int(p), 16, 8), bitfieldExtract(int(p), 24, 8)));
+}
+
+void main() {
+    uint col = gl_LocalInvocationID.x;
+    uint globalCol = gl_WorkGroupID.x*TS + col;
+
+    for (uint t = 0; t < dims.K/vec; t += TS) {
+        uint idx = t + col;
+        cache[idx] = A[idx];
+    }
+    barrier();
+
+    float acc = 0.0;
+    if (globalCol < dims.N) {
+        for (uint k = 0; k < dims.K; k += 16) {
+            uvec4 raw = B[(k / 16u) * dims.N + globalCol];
+            float sc = float(scale[(k / QBLOCK) * dims.N + globalCol]);
+            float d = dot(cache[k / 4u],     unpackInt8x4(raw.x));
+            d += dot(cache[k / 4u + 1u], unpackInt8x4(raw.y));
+            d += dot(cache[k / 4u + 2u], unpackInt8x4(raw.z));
+            d += dot(cache[k / 4u + 3u], unpackInt8x4(raw.w));
+            acc += sc * d;
+        }
+    } else {
+        acc = uintBitsToFloat(0xFF800000u);
+    }
+
+    redValue[col] = acc;
+    redIndex[col] = globalCol;
+    barrier();
+    for (uint stride = TS/2; stride > 0; stride >>= 1) {
+        if (col < stride) {
+            float otherValue = redValue[col + stride];
+            uint otherIndex = redIndex[col + stride];
+            if (otherValue > redValue[col] || (otherValue == redValue[col] && otherIndex < redIndex[col])) {
+                redValue[col] = otherValue;
+                redIndex[col] = otherIndex;
+            }
+        }
+        barrier();
+    }
+    if (col == 0) {
+        maxValue[gl_WorkGroupID.x] = redValue[0];
+        maxIndex[gl_WorkGroupID.x] = redIndex[0];
+    }
+}

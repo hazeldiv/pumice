@@ -39,6 +39,7 @@ model_state createState(session s, const model_config* spec, int maxM, int vocab
     st.embOut = createZeroed(s, (int64_t)sizeof(float) * mn, "embOut");
     st.embStaged = createZeroed(s, (int64_t)sizeof(float) * mn, "embStaged");
     st.yGated = createZeroed(s, (int64_t)sizeof(float) * maxM * (d->nV * d->dim), "yGated");
+    st.gdnNormSum = createZeroed(s, (int64_t)sizeof(float) * (d->nV > 0 ? d->nV * d->dim : 64), "gdnNormSum");
     st.attnOut = createZeroed(s, (int64_t)sizeof(float) * maxM * d->qOff, "attnOut");
     st.gAttn = createZeroed(s, (int64_t)sizeof(float) * maxM * d->qOff, "gAttn");
     st.qOut = createZeroed(s, (int64_t)sizeof(float) * mn, "qOut");
@@ -177,14 +178,15 @@ model_state createState(session s, const model_config* spec, int maxM, int vocab
         st.moeIds = createBufferNamed(s.dev.device, s.dev.physicalDevice, idsInit, (int64_t)sizeof(uint32_t) * maxM * slots, MEMORY_VRAM, "moeIds");
         free(idsInit);
         st.moeWeights = createZeroed(s, (int64_t)sizeof(float) * maxM * slots, "moeWeights");
+        st.moeLogits = createZeroed(s, (int64_t)sizeof(float) * d->experts, "moeLogits");
         st.moeSharedW = createZeroed(s, (int64_t)sizeof(float) * maxM, "moeSharedW");
         st.moeXn = createZeroed(s, (int64_t)sizeof(float) * maxM * d->K, "moeXn");
         st.moeH = createZeroed(s, (int64_t)sizeof(float) * maxM * slots * d->moeI, "moeH");
         st.moeP = createZeroed(s, (int64_t)sizeof(float) * maxM * slots * d->K, "moeP");
     }
 
-    buffer* bufs[60 + 8 * MODEL_MAX_LAYERS] = {
-        &st.h, &st.act, &st.embStaged, &st.embOut, &st.yGated, &st.attnOut, &st.gAttn, &st.qOut,
+    buffer* bufs[62 + 8 * MODEL_MAX_LAYERS] = {
+        &st.h, &st.act, &st.embStaged, &st.embOut, &st.yGated, &st.gdnNormSum, &st.attnOut, &st.gAttn, &st.qOut,
         &st.qProj, &st.kProj, &st.vProj, &st.zProj, &st.aProj, &st.bProj,
         &st.maxValue, &st.maxIndex, &st.result,
         &st.gAct, &st.uAct, &st.invRms, &st.qkvRaw, &st.gemvPartial, &st.qkvPartial,
@@ -193,9 +195,9 @@ model_state createState(session s, const model_config* spec, int maxM, int vocab
         &st.resid, &st.hcNormed, &st.hcDown, &st.hcMix, &st.hcMixed, &st.hcInj, &st.cur,
         &st.pleEmb, &st.pleVal, &st.pleKey, &st.pleKeyNorm, &st.pleQueryNorm, &st.pleGated, &st.pleOut, &st.pleConvHist,
         &st.idxQ, &st.idxScores, &st.idxMask, &st.dbgHc, &st.dbgDelta, &st.dbgQ, &st.dbgResid,
-        &st.moeIds, &st.moeWeights, &st.moeSharedW, &st.moeXn, &st.moeH, &st.moeP
+        &st.moeIds, &st.moeLogits, &st.moeWeights, &st.moeSharedW, &st.moeXn, &st.moeH, &st.moeP
     };
-    int nb = 60;
+    int nb = 62;
     for (int L = 0; L < d->layerCount; L++) {
         if (spec->layers[L].attn.type == ATTENTION_FULL || spec->layers[L].attn.type == ATTENTION_SPARSE) {
             bufs[nb++] = &st.kCache[L];
@@ -210,7 +212,7 @@ model_state createState(session s, const model_config* spec, int maxM, int vocab
             bufs[nb++] = &st.idxKCache[L];
         }
     }
-    buffer transfer[60 + 8 * MODEL_MAX_LAYERS];
+    buffer transfer[62 + 8 * MODEL_MAX_LAYERS];
     for (int i = 0; i < nb; i++) transfer[i] = *bufs[i];
     createTransferAndCopy(s.dev.device, s.dev.queue, transfer, nb);
     for (int i = 0; i < nb; i++) releaseStaging(s.dev.device, bufs[i]);
@@ -237,6 +239,7 @@ void destroyState(session s, model_state* st) {
     destroyBuffer(s.dev.device, st->embOut);
     destroyBuffer(s.dev.device, st->embStaged);
     destroyBuffer(s.dev.device, st->yGated);
+    destroyBuffer(s.dev.device, st->gdnNormSum);
     destroyBuffer(s.dev.device, st->attnOut);
     destroyBuffer(s.dev.device, st->gAttn);
     destroyBuffer(s.dev.device, st->qOut);
@@ -308,6 +311,7 @@ void destroyState(session s, model_state* st) {
     if (st->moeIds.buffer != VK_NULL_HANDLE) {
         destroyBuffer(s.dev.device, st->moeIds);
         destroyBuffer(s.dev.device, st->moeWeights);
+        destroyBuffer(s.dev.device, st->moeLogits);
         destroyBuffer(s.dev.device, st->moeSharedW);
         destroyBuffer(s.dev.device, st->moeXn);
         destroyBuffer(s.dev.device, st->moeH);

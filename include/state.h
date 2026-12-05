@@ -22,6 +22,7 @@ typedef struct model_state {
     buffer embOut;
     buffer embStaged;
     buffer yGated;
+    buffer gdnNormSum;
     buffer attnOut;
     buffer gAttn;
     buffer qOut;
@@ -87,6 +88,7 @@ typedef struct model_state {
     buffer dbgResid;
     buffer logits;
     buffer moeIds;
+    buffer moeLogits;
     buffer moeWeights;
     buffer moeSharedW;
     buffer moeXn;

@@ -1,0 +1,32 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint K; uint N; uint chunks; } p;
+
+layout(set = 0, binding = 0) readonly buffer X { vec4 x[]; };
+layout(set = 0, binding = 1) readonly buffer W { uvec4 w[]; };
+layout(set = 0, binding = 2) writeonly buffer P { float part[]; };
+
+void main() {
+    uint n = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    uint chunk = gl_WorkGroupID.y;
+    uint step = (p.K + p.chunks - 1u) / p.chunks;
+    step = ((step + 7u) / 8u) * 8u;
+    uint k0 = chunk * step;
+    uint k1 = min(k0 + step, p.K);
+    if (n >= p.N || k0 >= p.K) {
+        if (n < p.N) part[chunk * p.N + n] = 0.0;
+        return;
+    }
+    float acc = 0.0;
+    for (uint k = k0; k < k1; k += 8u) {
+        uvec4 raw = w[(k / 8u) * p.N + n];
+        vec4 a = vec4(unpackHalf2x16(raw.x), unpackHalf2x16(raw.y));
+        vec4 b = vec4(unpackHalf2x16(raw.z), unpackHalf2x16(raw.w));
+        acc += dot(x[k / 4u], a) + dot(x[k / 4u + 1u], b);
+    }
+    part[chunk * p.N + n] = acc;
+}

@@ -1,0 +1,16 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint N; uint chunks; } p;
+
+layout(set = 0, binding = 0) readonly buffer P { float part[]; };
+layout(set = 0, binding = 1) writeonly buffer O { float outv[]; };
+
+void main() {
+    uint g = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (g >= p.N) return;
+    float acc = 0.0;
+    for (uint z = 0; z < p.chunks; z++) acc += part[z * p.N + g];
+    outv[g] = acc;
+}

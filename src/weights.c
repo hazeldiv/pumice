@@ -705,6 +705,111 @@ static void loadEmbedLike(session s, const char* const* candPaths, int candCount
     cacheRelease(ct);
 }
 
+static const sa_tensor* resolveEmbedSource(const char* const* candPaths, int candCount, const char* hfName, safetensors* sfCand, int* openedOut) {
+    const sa_tensor* t = NULL;
+    int opened = 0;
+    for (int i = 0; i < candCount && t == NULL; i++) {
+        if (candPaths[i] == NULL) continue;
+        const char* p = candPaths[i];
+        if (safetensors_open(sfCand, &p, 1) == 0) {
+            t = safetensors_find(sfCand, hfName);
+            if (t != NULL) opened = 1;
+            else safetensors_close(sfCand);
+        }
+    }
+    *openedOut = opened;
+    return t;
+}
+
+static uint16_t* readEmbedBf16(const safetensors* sfUse, const sa_tensor* t, int V, int K) {
+    uint16_t* bf = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)V * K);
+    if (bf == NULL) fatal("out of host memory: lm_head source");
+    if (t->dtype == SA_DTYPE_BF16) {
+        FILE* f = sfUse->files[t->fileIndex];
+        _fseeki64(f, t->offset, SEEK_SET);
+        if (fread(bf, sizeof(uint16_t), (size_t)V * K, f) != (size_t)V * K) fatal("lm_head read error");
+    } else {
+        int64_t n = 0;
+        float* src = safetensors_load_f32(sfUse, t, &n);
+        if (!src || n != (int64_t)V * K) fatal("lm_head read error");
+        for (int64_t i = 0; i < (int64_t)V * K; i++) bf[i] = float_to_bf16(src[i]);
+        free(src);
+    }
+    return bf;
+}
+
+static void quantizeBf16ToQ8(const uint16_t* src, int K, int V, int block, uint8_t* qdata, float* scale) {
+    int groups = (K + block - 1) / block;
+    for (int g = 0; g < groups; g++) {
+        int k0 = g * block;
+        int k1 = k0 + block;
+        if (k1 > K) k1 = K;
+        for (int n = 0; n < V; n++) {
+            const uint16_t* row = src + (size_t)n * K + k0;
+            float mx = 0.0f;
+            for (int i = 0; i < k1 - k0; i++) {
+                float v = fabsf(bf16_to_float(row[i]));
+                if (v > mx) mx = v;
+            }
+            float s = mx > 0.0f ? mx / 127.0f : 1.0f;
+            float inv = 1.0f / s;
+            scale[(size_t)g * V + n] = s;
+            for (int i = 0; i < k1 - k0; i++) {
+                int q = (int)lrintf(bf16_to_float(row[i]) * inv);
+                if (q > 127) q = 127;
+                if (q < -127) q = -127;
+                qdata[(size_t)(k0 + i) * V + n] = (uint8_t)(int8_t)q;
+            }
+        }
+    }
+}
+
+static void loadLmHead(session s, const char* const* candPaths, int candCount, const char* hfName, int V, int K, QuantType q, model_weights* w) {
+    w->lmHeadQuant = QUANT_FP16;
+    if (q == QUANT_FP16) {
+        loadEmbedLike(s, candPaths, candCount, hfName, "lmHead", V, K, &w->lmHead);
+        return;
+    }
+    cachedTensor* ct = cacheFind("lmHead", q);
+    if (ct == NULL && g_pumiceOpen) ct = pumiceReadQuant("lmHead", q, K, V, 1);
+    if (ct == NULL) {
+        safetensors sfCand;
+        int opened = 0;
+        const sa_tensor* t = resolveEmbedSource(candPaths, candCount, hfName, &sfCand, &opened);
+        const safetensors* sfUse = opened ? &sfCand : shardSource();
+        if (t == NULL && sfUse != NULL) t = safetensors_find(sfUse, hfName);
+        if (t == NULL) t = require(sfUse, hfName);
+        if (t->ndim < 2 || t->shape[0] != V || t->shape[1] != K) fatal("lm_head shape mismatch");
+        int block = quant_block(q);
+        int scaleCount = (int)quant_scale_count(q, K, V);
+        uint16_t* bf = readEmbedBf16(sfUse, t, V, K);
+        uint8_t* qdata = (uint8_t*)malloc((size_t)K * V);
+        float* qscale = (float*)malloc(sizeof(float) * scaleCount);
+        quantizeBf16ToQ8(bf, K, V, block, qdata, qscale);
+        free(bf);
+        uint8_t* tw = (uint8_t*)malloc((size_t)K * V);
+        transpose_block16(qdata, tw, K, V, q);
+        free(qdata);
+        void* scale = scaleToFp16(qscale, scaleCount);
+        free(qscale);
+        ct = cacheStore("lmHead", q, K, V, tw, K * V, scale, scaleCount);
+        pumiceExportTensor(ct);
+        if (opened) safetensors_close(&sfCand);
+    }
+    w->lmHeadT.q = q;
+    w->lmHeadT.rows = K;
+    w->lmHeadT.cols = V;
+    w->lmHeadT.data = createBufferNamed(s.dev.device, s.dev.physicalDevice, ct->data, ct->dataBytes, MEMORY_VRAM, "lmHead");
+    countBuffer("lmHead", -1, w->lmHeadT.data);
+    registerWeightBuffer(&w->lmHeadT.data);
+    int scaleBytes = quant_scale_bytes(q);
+    w->lmHeadT.scale = createBufferNamed(s.dev.device, s.dev.physicalDevice, ct->scale, scaleBytes * ct->scaleCount, MEMORY_VRAM, "lmHead-scale");
+    countBuffer("lmHead-scale", -1, w->lmHeadT.scale);
+    registerWeightBuffer(&w->lmHeadT.scale);
+    cacheRelease(ct);
+    w->lmHeadQuant = q;
+}
+
 static buffer loadConv(session s, const char* name, int layer, const model_dims* d) {
     char cacheName[80];
     snprintf(cacheName, sizeof(cacheName), "conv_%d", layer);
@@ -1338,12 +1443,17 @@ model_weights createWeights(session s, const model_config* spec, const char* wei
     loadEmbedLike(s, embedCands, embedCandCount, "model.language_model.embed_tokens.weight", "embed", V, d->K, &w.embed);
     if (d->tied) {
         w.lmHead = w.embed;
+        w.lmHeadQuant = QUANT_FP16;
     } else {
-        loadEmbedLike(s, headCands, headCandCount, "lm_head.weight", "lmHead", V, d->K, &w.lmHead);
+        QuantType lmq = spec->lmHeadQ;
+        if (getenv("PUMICE_LMHEAD_FP16") != NULL) lmq = QUANT_FP16;
+        else if (d->arch == ARCH_QWEN4 && lmq == QUANT_FP16) lmq = QUANT_Q8_256;
+        loadLmHead(s, headCands, headCandCount, "lm_head.weight", V, d->K, lmq, &w);
     }
 
     char n1[256], n2[256], n3[256], n4[256];
     int vGroup = d->nQk > 0 ? d->nV / d->nQk : 1;
+    QuantType hcq = (d->arch == ARCH_QWEN4 && getenv("PUMICE_HC_FP16") == NULL) ? QUANT_Q8_256 : QUANT_FP16;
 
     for (int L = 0; L < spec->dims.layerCount; L++) {
         const layer* ly = &spec->layers[L];
@@ -1510,13 +1620,13 @@ model_weights createWeights(session s, const model_config* spec, const char* wei
             if (!tensorHave("hcAttnDown", q, d->resN, d->hcLowrank + d->hcCount)) dmat = q4mat(dn, d->resN, d->hcLowrank + d->hcCount);
             char dname[64];
             snprintf(dname, sizeof(dname), "hcAttnDown_%d", L);
-            loadTensorInto(s, &w.hcAttn[L].downInject, dname, L, d->resN, d->hcLowrank + d->hcCount, QUANT_FP16, 1.0f, dmat);
+            loadTensorInto(s, &w.hcAttn[L].downInject, dname, L, d->resN, d->hcLowrank + d->hcCount, hcq, 1.0f, dmat);
             free(dmat);
             float* umat = NULL;
             if (!tensorHave("hcAttnUp", q, d->hcLowrank, d->resN)) umat = q4mat(un, d->hcLowrank, d->resN);
             char uname[64];
             snprintf(uname, sizeof(uname), "hcAttnUp_%d", L);
-            loadTensorInto(s, &w.hcAttn[L].up, uname, L, d->hcLowrank, d->resN, QUANT_FP16, 1.0f, umat);
+            loadTensorInto(s, &w.hcAttn[L].up, uname, L, d->hcLowrank, d->resN, hcq, 1.0f, umat);
             free(umat);
 
             snprintf(hn, sizeof(hn), "blk.%d.hc_ffn_norm.weight", L);
@@ -1527,12 +1637,12 @@ model_weights createWeights(session s, const model_config* spec, const char* wei
             dmat = NULL;
             if (!tensorHave("hcFfnDown", q, d->resN, d->hcLowrank + d->hcCount)) dmat = q4mat(dn, d->resN, d->hcLowrank + d->hcCount);
             snprintf(dname, sizeof(dname), "hcFfnDown_%d", L);
-            loadTensorInto(s, &w.hcFfn[L].downInject, dname, L, d->resN, d->hcLowrank + d->hcCount, QUANT_FP16, 1.0f, dmat);
+            loadTensorInto(s, &w.hcFfn[L].downInject, dname, L, d->resN, d->hcLowrank + d->hcCount, hcq, 1.0f, dmat);
             free(dmat);
             umat = NULL;
             if (!tensorHave("hcFfnUp", q, d->hcLowrank, d->resN)) umat = q4mat(un, d->hcLowrank, d->resN);
             snprintf(uname, sizeof(uname), "hcFfnUp_%d", L);
-            loadTensorInto(s, &w.hcFfn[L].up, uname, L, d->hcLowrank, d->resN, QUANT_FP16, 1.0f, umat);
+            loadTensorInto(s, &w.hcFfn[L].up, uname, L, d->hcLowrank, d->resN, hcq, 1.0f, umat);
             free(umat);
 
             if (ly->attn.type == ATTENTION_SPARSE) {
@@ -1690,11 +1800,11 @@ model_weights createWeights(session s, const model_config* spec, const char* wei
         registerWeightBufferSmall(&w.hcFinal.norm);
         float* dmat = NULL;
         if (!tensorHave("hcFinalDown", q0, d->resN, d->hcLowrank)) dmat = q4mat("output_hc_down.weight", d->resN, d->hcLowrank);
-        loadTensorInto(s, &w.hcFinal.downInject, "hcFinalDown", -1, d->resN, d->hcLowrank, QUANT_FP16, 1.0f, dmat);
+        loadTensorInto(s, &w.hcFinal.downInject, "hcFinalDown", -1, d->resN, d->hcLowrank, hcq, 1.0f, dmat);
         free(dmat);
         float* umat = NULL;
         if (!tensorHave("hcFinalUp", q0, d->hcLowrank, d->resN)) umat = q4mat("output_hc_up.weight", d->hcLowrank, d->resN);
-        loadTensorInto(s, &w.hcFinal.up, "hcFinalUp", -1, d->hcLowrank, d->resN, QUANT_FP16, 1.0f, umat);
+        loadTensorInto(s, &w.hcFinal.up, "hcFinalUp", -1, d->hcLowrank, d->resN, hcq, 1.0f, umat);
         free(umat);
     }
 
@@ -1803,10 +1913,15 @@ void destroyWeights(session s, model_weights* w) {
     free(w->tensorBufs);
     destroyBuffer(s.dev.device, w->theta);
     destroyBuffer(s.dev.device, w->gammaFinal);
-    destroyBuffer(s.dev.device, w->lmHead);
+    if (w->lmHeadQuant != QUANT_FP16) {
+        destroyTensor(s, &w->lmHeadT);
+    } else {
+        destroyBuffer(s.dev.device, w->lmHead);
+    }
     if (w->lmHead.buffer != w->embed.buffer) {
         destroyBuffer(s.dev.device, w->embed);
     }
 }
+
 
 

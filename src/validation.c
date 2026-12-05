@@ -569,6 +569,273 @@ static void validateIndexer(session s) {
     destroyBuffer(s.dev.device, qnb); destroyBuffer(s.dev.device, gnb);
 }
 
+static void validateMatVec(session s, int K, int N) {
+    float* x = getData(301, 1, K);
+    float* W = getData(302, K, N);
+    uint16_t* w16 = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)K * N);
+    for (int k = 0; k < K; k++)
+        for (int n = 0; n < N; n++) w16[(size_t)k * N + n] = float_to_fp16(W[(size_t)k * N + n]);
+    uint8_t* tw = (uint8_t*)malloc((size_t)2 * K * N);
+    transpose_block16((uint8_t*)w16, tw, K, N, QUANT_FP16);
+
+    float* ref = (float*)calloc((size_t)N, sizeof(float));
+    for (int n = 0; n < N; n++) {
+        double acc = 0.0;
+        for (int k = 0; k < K; k++) acc += (double)x[k] * fp16_to_float(w16[(size_t)k * N + n]);
+        ref[n] = (float)acc;
+    }
+
+    buffer xb = makeBuffer(s, x, (int64_t)K * 4);
+    buffer wb = makeBuffer(s, tw, (int64_t)2 * K * N);
+
+    float* outBase = (float*)calloc((size_t)N, sizeof(float));
+    buffer ob = makeBuffer(s, outBase, (int64_t)N * 4);
+    buffer bufs[3] = {xb, wb, ob};
+    int push[2] = {K, N};
+    runOp(s, "MatVec-FP16.spv", bufs, 3, push, 2, (N + 255) / 256, 1);
+    readBuffer(s.dev.device, s.dev.physicalDevice, s.dev.queue, ob, outBase);
+    char name[64];
+    snprintf(name, sizeof(name), "Qwen4 MatVec K=%d N=%d", K, N);
+    reportMaxErr(name, outBase, ref, N);
+
+    int xg = (N + 255) / 256;
+    int chunks = 64 / xg;
+    if (chunks < 1) chunks = 1;
+    int step = ((K + chunks - 1) / chunks + 7) / 8 * 8;
+    chunks = (K + step - 1) / step;
+
+    float* part = (float*)calloc((size_t)chunks * N, sizeof(float));
+    float* outSplit = (float*)calloc((size_t)N, sizeof(float));
+    buffer pb = makeBuffer(s, part, (int64_t)chunks * N * 4);
+    buffer osb = makeBuffer(s, outSplit, (int64_t)N * 4);
+    buffer sbufs[3] = {xb, wb, pb};
+    int spush[3] = {K, N, chunks};
+    runOp(s, "MatVec-FP16-SplitK.spv", sbufs, 3, spush, 3, xg, chunks);
+    buffer rbufs[2] = {pb, osb};
+    int rpush[2] = {N, chunks};
+    runOp(s, "Reduce-Sum.spv", rbufs, 2, rpush, 2, (N + 255) / 256, 1);
+    readBuffer(s.dev.device, s.dev.physicalDevice, s.dev.queue, osb, outSplit);
+    snprintf(name, sizeof(name), "Qwen4 MatVecSplit K=%d N=%d", K, N);
+    reportMaxErr(name, outSplit, ref, N);
+
+    free(x); free(W); free(w16); free(tw); free(ref); free(outBase); free(part); free(outSplit);
+    destroyBuffer(s.dev.device, xb); destroyBuffer(s.dev.device, wb); destroyBuffer(s.dev.device, ob);
+    destroyBuffer(s.dev.device, pb); destroyBuffer(s.dev.device, osb);
+}
+
+static void validateLmHeadQ8(session s, int K, int V) {
+    QuantType q = QUANT_Q8_256;
+    int block = quant_block(q);
+    float* x = getData(401, 1, K);
+    float* W = getData(402, K, V);
+    QuantizedData qd = quantizeDataQ8(W, K, V, q);
+    int scaleCount = (int)quant_scale_count(q, K, V);
+    uint8_t* tw = (uint8_t*)malloc((size_t)K * V);
+    transpose_block16(qd.data, tw, K, V, q);
+    uint16_t* sc = (uint16_t*)malloc(sizeof(uint16_t) * scaleCount);
+    for (int i = 0; i < scaleCount; i++) sc[i] = float_to_fp16(qd.scale[i]);
+
+    float* ref = (float*)calloc((size_t)V, sizeof(float));
+    for (int n = 0; n < V; n++) {
+        double acc = 0.0;
+        for (int k = 0; k < K; k++) {
+            int8_t wv = (int8_t)qd.data[(size_t)k * V + n];
+            acc += (double)x[k] * ((float)wv * qd.scale[(k / block) * V + n]);
+        }
+        ref[n] = (float)acc;
+    }
+
+    buffer xb = makeBuffer(s, x, (int64_t)K * 4);
+    buffer wb = makeBuffer(s, tw, (int64_t)K * V);
+    buffer sb = makeBuffer(s, sc, (int64_t)sizeof(uint16_t) * scaleCount);
+    float* out = (float*)calloc((size_t)V, sizeof(float));
+    buffer ob = makeBuffer(s, out, (int64_t)V * 4);
+    buffer bufs[4] = {xb, wb, ob, sb};
+    int push[3] = {1, V, K};
+    runOp(s, "LMHead-GEMV-Plain-Q8.spv", bufs, 4, push, 3, (V + 255) / 256, 1);
+    readBuffer(s.dev.device, s.dev.physicalDevice, s.dev.queue, ob, out);
+    char name[64];
+    snprintf(name, sizeof(name), "Qwen4 LmHeadQ8 K=%d V=%d", K, V);
+    reportMaxErr(name, out, ref, V);
+
+    free(x); free(W); free(qd.data); free(qd.scale); free(tw); free(sc); free(ref); free(out);
+    destroyBuffer(s.dev.device, xb); destroyBuffer(s.dev.device, wb); destroyBuffer(s.dev.device, sb); destroyBuffer(s.dev.device, ob);
+}
+
+static void validateGdn(session s, int VH, int QK, int DIM) {
+    int stateN = VH * DIM * DIM;
+    float* Q = getData(501, 1, QK * DIM);
+    float* K = getData(502, 1, QK * DIM);
+    float* V = getData(503, 1, VH * DIM);
+    float* aRaw = getData(504, 1, VH);
+    float* bRaw = getData(505, 1, VH);
+    float* z = getData(506, 1, VH * DIM);
+    float* wnorm = getData(507, 1, DIM);
+    float* aLog = getData(508, 1, VH);
+    float* dtB = getData(509, 1, VH);
+    for (int i = 0; i < VH; i++) { aLog[i] = fabsf(aLog[i]) * 0.1f; dtB[i] *= 0.1f; }
+    for (int i = 0; i < DIM; i++) wnorm[i] = 0.5f + fabsf(wnorm[i]);
+    float* S0 = getData(510, 1, stateN);
+    for (int i = 0; i < stateN; i++) S0[i] *= 0.1f;
+    float* Sinit = (float*)malloc(sizeof(float) * stateN);
+    memcpy(Sinit, S0, sizeof(float) * stateN);
+
+    int rpb = 4, blocks = (DIM + rpb - 1) / rpb;
+    float* y1 = (float*)calloc((size_t)VH * DIM, sizeof(float));
+    float* y2 = (float*)calloc((size_t)VH * DIM, sizeof(float));
+    float* S1 = (float*)malloc(sizeof(float) * stateN);
+    float* S2 = (float*)malloc(sizeof(float) * stateN);
+    float* ns = (float*)calloc((size_t)VH * blocks, sizeof(float));
+
+    buffer qb = makeBuffer(s, Q, (int64_t)QK * DIM * 4);
+    buffer kb = makeBuffer(s, K, (int64_t)QK * DIM * 4);
+    buffer vb = makeBuffer(s, V, (int64_t)VH * DIM * 4);
+    buffer ab = makeBuffer(s, aRaw, (int64_t)VH * 4);
+    buffer bb = makeBuffer(s, bRaw, (int64_t)VH * 4);
+    buffer zb = makeBuffer(s, z, (int64_t)VH * DIM * 4);
+    buffer wb = makeBuffer(s, wnorm, (int64_t)DIM * 4);
+    buffer alb = makeBuffer(s, aLog, (int64_t)VH * 4);
+    buffer dtb = makeBuffer(s, dtB, (int64_t)VH * 4);
+    buffer sb1 = makeBuffer(s, Sinit, (int64_t)stateN * 4);
+    buffer sb2 = makeBuffer(s, Sinit, (int64_t)stateN * 4);
+    buffer yb1 = makeBuffer(s, y1, (int64_t)VH * DIM * 4);
+    buffer yb2 = makeBuffer(s, y2, (int64_t)VH * DIM * 4);
+    buffer nsb = makeBuffer(s, ns, (int64_t)VH * blocks * 4);
+
+    buffer b1[11] = {qb, kb, vb, ab, bb, sb1, yb1, zb, wb, alb, dtb};
+    int p1[4] = {VH, QK, DIM, 1};
+    runOp(s, "GatedDeltaNet.spv", b1, 11, p1, 4, VH, 1);
+    readBuffer(s.dev.device, s.dev.physicalDevice, s.dev.queue, yb1, y1);
+    readBuffer(s.dev.device, s.dev.physicalDevice, s.dev.queue, sb1, S1);
+
+    buffer b2[12] = {qb, kb, vb, ab, bb, sb2, yb2, zb, wb, alb, dtb, nsb};
+    int p2[6] = {VH, QK, DIM, 1, rpb, blocks};
+    runOp(s, "GatedDeltaNet-Split.spv", b2, 12, p2, 6, VH, blocks);
+    buffer nb[4] = {yb2, zb, wb, nsb};
+    int pn[4] = {VH, DIM, blocks, 1};
+    runOp(s, "GatedDeltaNet-Norm.spv", nb, 4, pn, 4, (VH * DIM + 255) / 256, 1);
+    readBuffer(s.dev.device, s.dev.physicalDevice, s.dev.queue, yb2, y2);
+    readBuffer(s.dev.device, s.dev.physicalDevice, s.dev.queue, sb2, S2);
+
+    reportMaxErr("Qwen4 GdnSplit y", y2, y1, VH * DIM);
+    reportMaxErr("Qwen4 GdnSplit state", S2, S1, stateN);
+
+    free(Q); free(K); free(V); free(aRaw); free(bRaw); free(z); free(wnorm); free(aLog); free(dtB);
+    free(S0); free(Sinit); free(y1); free(y2); free(S1); free(S2); free(ns);
+    destroyBuffer(s.dev.device, qb); destroyBuffer(s.dev.device, kb); destroyBuffer(s.dev.device, vb);
+    destroyBuffer(s.dev.device, ab); destroyBuffer(s.dev.device, bb); destroyBuffer(s.dev.device, zb);
+    destroyBuffer(s.dev.device, wb); destroyBuffer(s.dev.device, alb); destroyBuffer(s.dev.device, dtb);
+    destroyBuffer(s.dev.device, sb1); destroyBuffer(s.dev.device, sb2); destroyBuffer(s.dev.device, yb1);
+    destroyBuffer(s.dev.device, yb2); destroyBuffer(s.dev.device, nsb);
+}
+
+static void validateHcQ8(session s, int K, int N) {
+    QuantType q = QUANT_Q8_256;
+    int block = quant_block(q);
+    float* x = getData(601, 1, K);
+    float* W = getData(602, K, N);
+    QuantizedData qd = quantizeDataQ8(W, K, N, q);
+    int scaleCount = (int)quant_scale_count(q, K, N);
+    uint8_t* tw = (uint8_t*)malloc((size_t)K * N);
+    transpose_block16(qd.data, tw, K, N, q);
+    uint16_t* sc = (uint16_t*)malloc(sizeof(uint16_t) * scaleCount);
+    for (int i = 0; i < scaleCount; i++) sc[i] = float_to_fp16(qd.scale[i]);
+
+    float* ref = (float*)calloc((size_t)N, sizeof(float));
+    for (int n = 0; n < N; n++) {
+        double acc = 0.0;
+        for (int k = 0; k < K; k++) {
+            int8_t wv = (int8_t)qd.data[(size_t)k * N + n];
+            acc += (double)x[k] * ((float)wv * qd.scale[(k / block) * N + n]);
+        }
+        ref[n] = (float)acc;
+    }
+
+    buffer xb = makeBuffer(s, x, (int64_t)K * 4);
+    buffer wb = makeBuffer(s, tw, (int64_t)K * N);
+    buffer sb = makeBuffer(s, sc, (int64_t)sizeof(uint16_t) * scaleCount);
+
+    float* out = (float*)calloc((size_t)N, sizeof(float));
+    buffer ob = makeBuffer(s, out, (int64_t)N * 4);
+    buffer bufs[4] = {xb, wb, ob, sb};
+    int push[2] = {K, N};
+    runOp(s, "MatVec-Q8.spv", bufs, 4, push, 2, (N + 255) / 256, 1);
+    readBuffer(s.dev.device, s.dev.physicalDevice, s.dev.queue, ob, out);
+    char name[64];
+    snprintf(name, sizeof(name), "Qwen4 MatVecQ8 K=%d N=%d", K, N);
+    reportMaxErr(name, out, ref, N);
+
+    int xg = (N + 255) / 256;
+    int maxChunks = (int)((int64_t)4 * K / N);
+    int chunks = 64 / xg;
+    if (chunks < 1) chunks = 1;
+    if (chunks > maxChunks) chunks = maxChunks;
+    int step = ((K + chunks - 1) / chunks + 15) / 16 * 16;
+    chunks = (K + step - 1) / step;
+    float* part = (float*)calloc((size_t)chunks * N, sizeof(float));
+    float* outs = (float*)calloc((size_t)N, sizeof(float));
+    buffer pb = makeBuffer(s, part, (int64_t)chunks * N * 4);
+    buffer osb = makeBuffer(s, outs, (int64_t)N * 4);
+    buffer sbufs[4] = {xb, wb, pb, sb};
+    int spush[3] = {K, N, chunks};
+    runOp(s, "MatVec-Q8-SplitK.spv", sbufs, 4, spush, 3, xg, chunks);
+    buffer rbufs[2] = {pb, osb};
+    int rpush[2] = {N, chunks};
+    runOp(s, "Reduce-Sum.spv", rbufs, 2, rpush, 2, (N + 255) / 256, 1);
+    readBuffer(s.dev.device, s.dev.physicalDevice, s.dev.queue, osb, outs);
+    snprintf(name, sizeof(name), "Qwen4 MatVecQ8Split K=%d N=%d", K, N);
+    reportMaxErr(name, outs, ref, N);
+
+    free(x); free(W); free(qd.data); free(qd.scale); free(tw); free(sc); free(ref);
+    free(out); free(part); free(outs);
+    destroyBuffer(s.dev.device, xb); destroyBuffer(s.dev.device, wb); destroyBuffer(s.dev.device, sb);
+    destroyBuffer(s.dev.device, ob); destroyBuffer(s.dev.device, pb); destroyBuffer(s.dev.device, osb);
+}
+
+static void validateHcUpQ8(session s, int K, int N, int hc) {
+    QuantType q = QUANT_Q8_256;
+    int block = quant_block(q);
+    float* d = getData(611, 1, K);
+    float* W = getData(612, K, N);
+    QuantizedData qd = quantizeDataQ8(W, K, N, q);
+    int scaleCount = (int)quant_scale_count(q, K, N);
+    uint8_t* tw = (uint8_t*)malloc((size_t)K * N);
+    transpose_block16(qd.data, tw, K, N, q);
+    uint16_t* sc = (uint16_t*)malloc(sizeof(uint16_t) * scaleCount);
+    for (int i = 0; i < scaleCount; i++) sc[i] = float_to_fp16(qd.scale[i]);
+
+    float* t = (float*)malloc(sizeof(float) * K);
+    for (int k = 0; k < K; k++) {
+        float v = d[k] / (float)hc;
+        t[k] = v / (1.0f + expf(-v));
+    }
+    float* ref = (float*)calloc((size_t)N, sizeof(float));
+    for (int n = 0; n < N; n++) {
+        double acc = 0.0;
+        for (int k = 0; k < K; k++) {
+            int8_t wv = (int8_t)qd.data[(size_t)k * N + n];
+            acc += (double)t[k] * ((float)wv * qd.scale[(k / block) * N + n]);
+        }
+        ref[n] = (float)acc;
+    }
+
+    buffer db = makeBuffer(s, d, (int64_t)K * 4);
+    buffer wb = makeBuffer(s, tw, (int64_t)K * N);
+    buffer sb = makeBuffer(s, sc, (int64_t)sizeof(uint16_t) * scaleCount);
+    float* out = (float*)calloc((size_t)N, sizeof(float));
+    buffer ob = makeBuffer(s, out, (int64_t)N * 4);
+    buffer bufs[4] = {db, wb, ob, sb};
+    int push[5] = {K, N, hc, 0, K};
+    runOp(s, "HcUp-Q8.spv", bufs, 4, push, 5, (N + 255) / 256, 1);
+    readBuffer(s.dev.device, s.dev.physicalDevice, s.dev.queue, ob, out);
+    char name[64];
+    snprintf(name, sizeof(name), "Qwen4 HcUpQ8 K=%d N=%d", K, N);
+    reportMaxErr(name, out, ref, N);
+
+    free(d); free(W); free(qd.data); free(qd.scale); free(tw); free(sc); free(t); free(ref); free(out);
+    destroyBuffer(s.dev.device, db); destroyBuffer(s.dev.device, wb); destroyBuffer(s.dev.device, sb); destroyBuffer(s.dev.device, ob);
+}
+
 void validation(void) {
     pickShaderRoot();
     session s = createSession();
@@ -586,9 +853,19 @@ void validation(void) {
 
     validateQwen4(s);
     validateIndexer(s);
+    validateMatVec(s, 8192, 260);
+    validateMatVec(s, 8192, 256);
+    validateMatVec(s, 2048, 260);
+    validateLmHeadQ8(s, 2048, 4096);
+    validateGdn(s, 2, 1, 128);
+    validateGdn(s, 4, 2, 128);
+    validateHcQ8(s, 8192, 260);
+    validateHcQ8(s, 256, 512);
+    validateHcUpQ8(s, 256, 512, 4);
 
     destroySession(s);
 }
+
 
 
 

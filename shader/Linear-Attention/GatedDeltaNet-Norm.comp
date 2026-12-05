@@ -1,0 +1,25 @@
+#version 450
+#define TS 256
+
+layout(local_size_x = TS, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Dimensions { uint heads; uint dim; uint blocks; uint act; } param;
+
+layout(set = 0, binding = 0) buffer YGatedBuffer { float yGated[]; };
+layout(set = 0, binding = 1) readonly buffer ZBuffer { float z[]; };
+layout(set = 0, binding = 2) readonly buffer WeightBuffer { float wnorm[]; };
+layout(set = 0, binding = 3) readonly buffer NormSumBuffer { float normSum[]; };
+
+void main() {
+    uint g = gl_GlobalInvocationID.x;
+    uint total = param.heads * param.dim;
+    if (g >= total) return;
+    uint h = g / param.dim;
+    uint r = g % param.dim;
+    float s = 0.0;
+    for (uint b = 0; b < param.blocks; b++) s += normSum[h * param.blocks + b];
+    float inv = inversesqrt(s / float(param.dim) + 1e-6);
+    float zv = z[g];
+    float gv = (param.act == 1u) ? (1.0 / (1.0 + exp(-zv))) : (zv / (1.0 + exp(-zv)));
+    yGated[g] = yGated[g] * inv * wnorm[r] * gv;
+}
