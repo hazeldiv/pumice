@@ -1233,35 +1233,101 @@ void exportEngramTable(pumice_writer* w, gguf* g, const model_dims* d, QuantType
     free(scales);
 }
 
-int engramReadRows(engram_table* t, const int64_t* rows, int count, float* out) {
-    if (t->f == NULL) return 0;
+static int engramDecodeRow(engram_table* t, FILE* f, int64_t r, float* out) {
     int dim = t->dim;
     int block = t->block;
     int blocksPerRow = (dim + block - 1) / block;
     uint8_t rowBuf[1024];
     uint16_t scaleBuf[64];
     if (t->rowBytes > (int64_t)sizeof(rowBuf) || blocksPerRow > (int)sizeof(scaleBuf) / 2) return 0;
-    for (int c = 0; c < count; c++) {
-        int64_t r = rows[c];
-        _fseeki64(t->f, t->dataOffset + r * t->rowBytes, SEEK_SET);
-        if (fread(rowBuf, 1, (size_t)t->rowBytes, t->f) != (size_t)t->rowBytes) return 0;
-        _fseeki64(t->f, t->scaleOffset + r * t->scaleBytes, SEEK_SET);
-        if (fread(scaleBuf, 2, (size_t)blocksPerRow, t->f) != (size_t)blocksPerRow) return 0;
-        for (int k = 0; k < dim; k++) {
-            float s = fp16_to_float(scaleBuf[k / block]);
-            float v;
-            if (quant_is_q8(t->q)) {
-                v = (float)(int8_t)rowBuf[k];
-            } else {
-                uint8_t b = rowBuf[k / 2];
-                int nib = (k & 1) ? (b & 0x0F) : ((b >> 4) & 0x0F);
-                int qv = nib < 8 ? nib : nib - 16;
-                v = (float)qv;
-            }
-            out[(size_t)c * dim + k] = v * s;
+    _fseeki64(f, t->dataOffset + r * t->rowBytes, SEEK_SET);
+    if (fread(rowBuf, 1, (size_t)t->rowBytes, f) != (size_t)t->rowBytes) return 0;
+    _fseeki64(f, t->scaleOffset + r * t->scaleBytes, SEEK_SET);
+    if (fread(scaleBuf, 2, (size_t)blocksPerRow, f) != (size_t)blocksPerRow) return 0;
+    for (int k = 0; k < dim; k++) {
+        float s = fp16_to_float(scaleBuf[k / block]);
+        float v;
+        if (quant_is_q8(t->q)) {
+            v = (float)(int8_t)rowBuf[k];
+        } else {
+            uint8_t b = rowBuf[k / 2];
+            int nib = (k & 1) ? (b & 0x0F) : ((b >> 4) & 0x0F);
+            int qv = nib < 8 ? nib : nib - 16;
+            v = (float)qv;
         }
+        out[k] = v * s;
     }
     return 1;
+}
+
+int engramReadRows(engram_table* t, const int64_t* rows, int count, float* out) {
+    if (t->f == NULL) return 0;
+    int dim = t->dim;
+    for (int c = 0; c < count; c++) {
+        if (!engramDecodeRow(t, t->f, rows[c], out + (size_t)c * dim)) return 0;
+    }
+    return 1;
+}
+
+typedef struct {
+    engram_table* t;
+    const int64_t* rows;
+    float* out;
+    int first;
+    int last;
+    int ok;
+} engramTask;
+
+static DWORD WINAPI engramThread(LPVOID p) {
+    engramTask* j = (engramTask*)p;
+    FILE* f = fopen(j->t->path, "rb");
+    if (f == NULL) {
+        j->ok = 0;
+        return 0;
+    }
+    j->ok = 1;
+    for (int c = j->first; c < j->last; c++) {
+        if (!engramDecodeRow(j->t, f, j->rows[c], j->out + (size_t)c * j->t->dim)) {
+            j->ok = 0;
+            break;
+        }
+    }
+    fclose(f);
+    return 0;
+}
+
+int engramReadRowsParallel(engram_table* t, const int64_t* rows, int count, float* out, int threads) {
+    if (t->f == NULL) return 0;
+    if (t->path[0] == '\0' || threads < 2 || count < 4) return engramReadRows(t, rows, count, out);
+    enum { MAXT = 8 };
+    if (threads > MAXT) threads = MAXT;
+    engramTask tasks[MAXT];
+    HANDLE handles[MAXT];
+    int used = 0;
+    int per = (count + threads - 1) / threads;
+    for (int i = 0; i < threads && i * per < count; i++) {
+        int first = i * per;
+        int last = first + per;
+        if (last > count) last = count;
+        tasks[used].t = t;
+        tasks[used].rows = rows;
+        tasks[used].out = out;
+        tasks[used].first = first;
+        tasks[used].last = last;
+        tasks[used].ok = 0;
+        handles[used] = CreateThread(NULL, 0, engramThread, &tasks[used], 0, NULL);
+        if (handles[used] == NULL) engramThread(&tasks[used]);
+        used++;
+    }
+    int ok = 1;
+    for (int i = 0; i < used; i++) {
+        if (handles[i] != NULL) {
+            WaitForSingleObject(handles[i], INFINITE);
+            CloseHandle(handles[i]);
+        }
+        if (!tasks[i].ok) ok = 0;
+    }
+    return ok;
 }
 
 model_weights createWeights(session s, const model_config* spec, const char* weightDir, int verbose) {
@@ -1291,6 +1357,7 @@ model_weights createWeights(session s, const model_config* spec, const char* wei
             const pumice_tensor* ts = pumice_tensor_find(&g_pumice, "engram.scale");
             if (te != NULL && ts != NULL) {
                 w.engram.f = fopen(pumicePath, "rb");
+                snprintf(w.engram.path, sizeof(w.engram.path), "%s", pumicePath);
                 w.engram.dataOffset = g_pumice.dataOffset + te->offset;
                 w.engram.dim = d->pleHeadDim;
                 w.engram.q = spec->engramQ;

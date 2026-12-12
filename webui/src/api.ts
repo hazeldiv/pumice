@@ -102,6 +102,8 @@ export interface ChatPayload {
 export interface ChatDone {
   tokens: number;
   elapsedMs: number;
+  prefillMs?: number;
+  decodeMs?: number;
 }
 
 export async function chatStream(
@@ -133,7 +135,12 @@ export async function chatStream(
       if (!line.startsWith("data: ")) continue;
       const event = JSON.parse(line.slice(6));
       if (event.delta) onDelta(event.delta);
-      if (event.done) done = { tokens: event.tokens, elapsedMs: event.elapsedMs };
+      if (event.done) done = {
+        tokens: event.tokens,
+        elapsedMs: event.elapsedMs,
+        prefillMs: event.prefillMs,
+        decodeMs: event.decodeMs,
+      };
       if (event.error) error = event.error;
     }
   }

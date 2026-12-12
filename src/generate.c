@@ -1356,7 +1356,7 @@ static void qwen4PleEmb(generator* g, int startPos, int count) {
                 hidx++;
             }
         }
-        engramReadRows(&g->w.engram, rows, heads, emb);
+        engramReadRowsParallel(&g->w.engram, rows, heads, emb, 4);
         for (int k = 0; k < d->pleEmbedDim; k++) dst[(size_t)mi * d->pleEmbedDim + k] = emb[k];
     }
     free(rows);

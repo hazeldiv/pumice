@@ -33,6 +33,7 @@ typedef struct hyper_conn {
 
 typedef struct engram_table {
     FILE* f;
+    char path[512];
     int64_t dataOffset;
     int64_t rowBytes;
     int64_t scaleBytes;
@@ -91,5 +92,6 @@ model_weights createWeights(session s, const model_config* spec, const char* wei
 void weightsSetExport(int enabled);
 void destroyWeights(session s, model_weights* w);
 int engramReadRows(engram_table* t, const int64_t* rows, int count, float* out);
+int engramReadRowsParallel(engram_table* t, const int64_t* rows, int count, float* out, int threads);
 
 #endif

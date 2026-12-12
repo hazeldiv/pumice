@@ -104,7 +104,8 @@ model_state createState(session s, const model_config* spec, int maxM, int vocab
     int numGroups = (vocab + 255) / 256;
     st.maxValue = createZeroed(s, (int64_t)sizeof(float) * numGroups, "maxValue");
     st.maxIndex = createZeroed(s, (int64_t)sizeof(uint32_t) * numGroups, "maxIndex");
-    st.result = createZeroed(s, sizeof(uint32_t) * 4, "result");
+    uint32_t resultInit[4] = {0, 0, 0, 0};
+    st.result = createBufferNamed(s.dev.device, s.dev.physicalDevice, resultInit, sizeof(uint32_t) * 4, MEMORY_RAM, "result");
     st.logits = createZeroed(s, (int64_t)sizeof(float) * vocab, "logits");
     sample_params spInit = {0};
     st.sampleParams = createBufferNamed(s.dev.device, s.dev.physicalDevice, &spInit, sizeof(sample_params), MEMORY_RAM, "sampleParams");

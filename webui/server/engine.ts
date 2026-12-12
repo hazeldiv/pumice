@@ -38,6 +38,8 @@ export interface LoadOptions {
 export interface ChatResult {
   tokens: number;
   elapsedMs: number;
+  prefillMs: number;
+  decodeMs: number;
   finishReason: "stop" | "length";
   cachedTokens: number;
 }
@@ -215,12 +217,19 @@ export class EngineManager {
     if (!this.engine) throw new Error("no model loaded");
     return this.enqueue(handle, async () => {
       const started = Date.now();
+      let firstAt = 0;
       const result = await this.addon.generate(this.engine, ids, { ...sampling, maxNew }, (ev: any) => {
-        if (ev.delta) onDelta(ev.delta);
+        if (ev.delta) {
+          if (!firstAt) firstAt = Date.now();
+          onDelta(ev.delta);
+        }
       });
+      const ended = Date.now();
       return {
         tokens: Number(result?.tokens ?? 0),
-        elapsedMs: Date.now() - started,
+        elapsedMs: ended - started,
+        prefillMs: firstAt ? firstAt - started : ended - started,
+        decodeMs: firstAt ? ended - firstAt : 0,
         finishReason: result?.finishReason === "length" ? "length" : "stop",
         cachedTokens: Number(result?.cachedTokens ?? 0),
       };

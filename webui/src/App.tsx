@@ -202,8 +202,10 @@ export default function App() {
         },
         controller.signal,
       );
-      const rate = done.elapsedMs > 0 ? (done.tokens / (done.elapsedMs / 1000)).toFixed(1) : "0";
-      setChatStatus(`${done.tokens} tokens, ${rate} tok/s`);
+      const decodeRate = done.decodeMs && done.tokens > 1 ? (done.tokens - 1) / (done.decodeMs / 1000) : 0;
+      const rate = (decodeRate > 0 ? decodeRate : done.elapsedMs > 0 ? done.tokens / (done.elapsedMs / 1000) : 0).toFixed(1);
+      const prefill = done.prefillMs ? ` (prefill ${(done.prefillMs / 1000).toFixed(1)}s)` : "";
+      setChatStatus(`${done.tokens} tokens, ${rate} tok/s${prefill}`);
     } catch (e) {
       if ((e as Error)?.name === "AbortError") {
         setChatStatus("stopped");
