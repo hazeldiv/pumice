@@ -1453,7 +1453,10 @@ model_weights createWeights(session s, const model_config* spec, const char* wei
 
     char n1[256], n2[256], n3[256], n4[256];
     int vGroup = d->nQk > 0 ? d->nV / d->nQk : 1;
-    QuantType hcq = (d->arch == ARCH_QWEN4 && getenv("PUMICE_HC_FP16") == NULL) ? QUANT_Q8_256 : QUANT_FP16;
+    QuantType hcq = QUANT_FP16;
+    if (d->arch == ARCH_QWEN4 && getenv("PUMICE_HC_FP16") == NULL) {
+        hcq = getenv("PUMICE_HC_Q4") != NULL ? QUANT_Q4_256 : QUANT_Q8_256;
+    }
 
     for (int L = 0; L < spec->dims.layerCount; L++) {
         const layer* ly = &spec->layers[L];
@@ -1652,17 +1655,18 @@ model_weights createWeights(session s, const model_config* spec, const char* wei
                 snprintf(iqn, sizeof(iqn), "blk.%d.indexer.q_norm.weight", L);
                 snprintf(ikn, sizeof(ikn), "blk.%d.indexer.k_norm.weight", L);
                 int idxQCols = d->indexerHeads * d->indexerHeadDim;
+                QuantType iq8 = getenv("PUMICE_IDX_FP16") != NULL ? QUANT_FP16 : QUANT_Q8_256;
                 float* qmat = NULL;
-                if (!tensorHave("idxQ", q, d->K, idxQCols)) qmat = q4mat(iq, d->K, idxQCols);
+                if (!tensorHave("idxQ", iq8, d->K, idxQCols)) qmat = q4mat(iq, d->K, idxQCols);
                 char qname[64];
                 snprintf(qname, sizeof(qname), "idxQ_%d", L);
-                loadTensorInto(s, &w.indexerQ[L], qname, L, d->K, idxQCols, QUANT_FP16, 1.0f, qmat);
+                loadTensorInto(s, &w.indexerQ[L], qname, L, d->K, idxQCols, iq8, 1.0f, qmat);
                 free(qmat);
                 float* kmat = NULL;
-                if (!tensorHave("idxK", q, d->K, d->indexerHeadDim)) kmat = q4mat(ik, d->K, d->indexerHeadDim);
+                if (!tensorHave("idxK", iq8, d->K, d->indexerHeadDim)) kmat = q4mat(ik, d->K, d->indexerHeadDim);
                 char kname[64];
                 snprintf(kname, sizeof(kname), "idxK_%d", L);
-                loadTensorInto(s, &w.indexerK[L], kname, L, d->K, d->indexerHeadDim, QUANT_FP16, 1.0f, kmat);
+                loadTensorInto(s, &w.indexerK[L], kname, L, d->K, d->indexerHeadDim, iq8, 1.0f, kmat);
                 free(kmat);
                 w.indexerQNorm[L] = loadQ4Vec(s, iqn, d->indexerHeadDim, "idxQNorm", L, 0);
                 registerWeightBufferSmall(&w.indexerQNorm[L]);

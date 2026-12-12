@@ -8,7 +8,7 @@
 
 layout(local_size_x = TS, local_size_y = 1, local_size_z = 1) in;
 
-layout(push_constant) uniform Params { uint N; uint K; uint slots; } dims;
+layout(push_constant) uniform Params { uint N; uint K; uint slots; uint chunks; } dims;
 
 layout(set = 0, binding = 0) readonly restrict buffer Logits { float logits[]; };
 layout(set = 0, binding = 1) readonly restrict buffer Act { vec4 x[]; };
@@ -28,7 +28,11 @@ void main() {
     uint e = gl_LocalInvocationID.x;
     uint kvec = dims.K / 4;
 
-    if (e < dims.N) probs[e] = logits[e];
+    if (e < dims.N) {
+        float s = 0.0;
+        for (uint c = 0; c < dims.chunks; c++) s += logits[c * dims.N + e];
+        probs[e] = s;
+    }
 
     float sg = 0.0;
     for (uint g = e; g < dims.K / 8; g += TS) {

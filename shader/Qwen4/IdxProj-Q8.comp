@@ -1,0 +1,38 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint M; uint K; uint N; uint outOff; uint usePos; uint maxCtx; } p;
+
+layout(set = 0, binding = 0) readonly buffer X { vec4 x[]; };
+layout(set = 0, binding = 1) readonly buffer W { uvec4 w[]; };
+layout(set = 0, binding = 2) writeonly buffer O { float o[]; };
+layout(set = 0, binding = 3) readonly buffer Pos { uint position[]; };
+layout(set = 0, binding = 4) readonly buffer Sc { float16_t scale[]; };
+
+vec4 unpackInt8x4(uint p) {
+    return vec4(ivec4(bitfieldExtract(int(p), 0, 8), bitfieldExtract(int(p), 8, 8),
+                      bitfieldExtract(int(p), 16, 8), bitfieldExtract(int(p), 24, 8)));
+}
+
+void main() {
+    uint n = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.y;
+    if (n >= p.N) return;
+    uint outRow = (p.usePos != 0u) ? (position[0] + m) : (p.outOff + m);
+    if (outRow >= p.maxCtx) return;
+    uint xb = m * (p.K / 4u);
+    float acc = 0.0;
+    for (uint k = 0u; k < p.K; k += 16u) {
+        uvec4 raw = w[(k / 16u) * p.N + n];
+        float sc = float(scale[(k / 256u) * p.N + n]);
+        float d = dot(x[xb + k / 4u], unpackInt8x4(raw.x));
+        d += dot(x[xb + k / 4u + 1u], unpackInt8x4(raw.y));
+        d += dot(x[xb + k / 4u + 2u], unpackInt8x4(raw.z));
+        d += dot(x[xb + k / 4u + 3u], unpackInt8x4(raw.w));
+        acc += sc * d;
+    }
+    o[outRow * p.N + n] = acc;
+}

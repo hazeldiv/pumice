@@ -88,7 +88,6 @@ typedef struct model_state {
     buffer dbgResid;
     buffer logits;
     buffer moeIds;
-    buffer moeLogits;
     buffer moeWeights;
     buffer moeSharedW;
     buffer moeXn;

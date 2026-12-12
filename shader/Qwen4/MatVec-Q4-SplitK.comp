@@ -1,0 +1,50 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint K; uint N; uint chunks; } p;
+
+layout(set = 0, binding = 0) readonly buffer X { vec4 x[]; };
+layout(set = 0, binding = 1) readonly buffer W { uvec4 w[]; };
+layout(set = 0, binding = 2) writeonly buffer P { float part[]; };
+layout(set = 0, binding = 3) readonly buffer Sc { float16_t scale[]; };
+
+vec4 unpackInt4x4(uint p) {
+    return vec4(ivec4(bitfieldExtract(int(p), 0, 4), bitfieldExtract(int(p), 4, 4),
+                      bitfieldExtract(int(p), 8, 4), bitfieldExtract(int(p), 12, 4)));
+}
+
+vec4 unpackInt4x4High(uint p) {
+    return vec4(ivec4(bitfieldExtract(int(p), 16, 4), bitfieldExtract(int(p), 20, 4),
+                      bitfieldExtract(int(p), 24, 4), bitfieldExtract(int(p), 28, 4)));
+}
+
+void main() {
+    uint n = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    uint chunk = gl_WorkGroupID.y;
+    uint step = (p.K + p.chunks - 1u) / p.chunks;
+    step = ((step + 31u) / 32u) * 32u;
+    uint k0 = chunk * step;
+    uint k1 = min(k0 + step, p.K);
+    if (n >= p.N || k0 >= p.K) {
+        if (n < p.N) part[chunk * p.N + n] = 0.0;
+        return;
+    }
+    float acc = 0.0;
+    for (uint k = k0; k < k1; k += 32u) {
+        uvec4 raw = w[(k / 32u) * p.N + n];
+        float sc = float(scale[(k / 256u) * p.N + n]);
+        float d = dot(x[k / 4u],     unpackInt4x4(raw.x));
+        d += dot(x[k / 4u + 1u], unpackInt4x4High(raw.x));
+        d += dot(x[k / 4u + 2u], unpackInt4x4(raw.y));
+        d += dot(x[k / 4u + 3u], unpackInt4x4High(raw.y));
+        d += dot(x[k / 4u + 4u], unpackInt4x4(raw.z));
+        d += dot(x[k / 4u + 5u], unpackInt4x4High(raw.z));
+        d += dot(x[k / 4u + 6u], unpackInt4x4(raw.w));
+        d += dot(x[k / 4u + 7u], unpackInt4x4High(raw.w));
+        acc += sc * d;
+    }
+    part[chunk * p.N + n] = acc;
+}

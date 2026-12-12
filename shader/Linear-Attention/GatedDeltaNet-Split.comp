@@ -89,21 +89,17 @@ void main() {
     float kq_dot = kq_dot_sh;
 
     float y = 0.0;
+    vec4 sreg[HEAD_DIM / 8];
     if (live) {
-        float vv = V[h * DIM + r];
         uint base4 = h * (DIM * DIM / 4) + r * (DIM / 4) + hlf * (DIM / 8);
-        vec4 vhA = vec4(0.0), vhB = vec4(0.0);
-        vec4 yA = vec4(0.0), yB = vec4(0.0);
-        for (uint j = 0; j < DIM / 8; j += 2) {
-            vec4 s0 = S[base4 + j];
-            vec4 s1 = S[base4 + j + 1];
-            vhA += s0 * k4[hlf * (DIM / 8) + j];
-            vhB += s1 * k4[hlf * (DIM / 8) + j + 1];
-            yA += s0 * q4[hlf * (DIM / 8) + j];
-            yB += s1 * q4[hlf * (DIM / 8) + j + 1];
+        vec4 vh4 = vec4(0.0);
+        vec4 y4 = vec4(0.0);
+        for (uint j = 0; j < DIM / 8; j++) {
+            vec4 s = S[base4 + j];
+            sreg[j] = s;
+            vh4 += s * k4[hlf * (DIM / 8) + j];
+            y4 += s * q4[hlf * (DIM / 8) + j];
         }
-        vec4 vh4 = vhA + vhB;
-        vec4 y4 = yA + yB;
         pairV[i] = vh4.x + vh4.y + vh4.z + vh4.w;
         pairY[i] = y4.x + y4.y + y4.z + y4.w;
     } else {
@@ -120,7 +116,7 @@ void main() {
         float bd = beta * delta;
         uint base4 = h * (DIM * DIM / 4) + r * (DIM / 4) + hlf * (DIM / 8);
         for (uint j = 0; j < DIM / 8; j++) {
-            S[base4 + j] = alpha * S[base4 + j] + bd * k4[hlf * (DIM / 8) + j];
+            S[base4 + j] = alpha * sreg[j] + bd * k4[hlf * (DIM / 8) + j];
         }
         y = alpha * y0 + beta * delta * kq_dot;
         if (hlf == 0u) yGated[h * DIM + r] = y;

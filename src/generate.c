@@ -286,7 +286,7 @@ static void buildFfn(generator* g, operation* ops, int* n, int L, int gemm, int 
     addGemmAdd(g, ops, n, L, &w->down[L], st->act, st->h, res, f, m);
 }
 
-static void addIdxProj(generator* g, operation* ops, int* n, buffer x, buffer w, buffer o, int m, int K, int N, int outOff, int usePos);
+static void addIdxProj(generator* g, operation* ops, int* n, buffer x, const tensor* wt, buffer o, int m, int K, int N, int outOff, int usePos);
 static void addIdxNormRope(generator* g, operation* ops, int* n, buffer q, buffer gamma, int m, int basePos, int usePos);
 static void addIdxGroupKey(generator* g, operation* ops, int* n, buffer kraw, buffer gamma, buffer kcache, int baseG, int count, int usePos);
 static void addIdxScore(generator* g, operation* ops, int* n, buffer q, buffer kcache, buffer scores, int m, int basePos, int usePos);
@@ -299,8 +299,8 @@ static void buildIndexer(generator* g, operation* ops, int* n, int L, int gemm, 
     int usePos = gemm ? 0 : 1;
     int basePos = gemm ? offset : 0;
     int idxN = d->indexerHeads * d->indexerHeadDim;
-    addIdxProj(g, ops, n, st->h, w->indexerQ[L].data, st->idxQ, m, d->K, idxN, 0, 0);
-    addIdxProj(g, ops, n, st->h, w->indexerK[L].data, st->idxKRaw[L], m, d->K, d->indexerHeadDim, offset, usePos);
+    addIdxProj(g, ops, n, st->h, &w->indexerQ[L], st->idxQ, m, d->K, idxN, 0, 0);
+    addIdxProj(g, ops, n, st->h, &w->indexerK[L], st->idxKRaw[L], m, d->K, d->indexerHeadDim, offset, usePos);
     addIdxNormRope(g, ops, n, st->idxQ, w->indexerQNorm[L], m, basePos, usePos);
     if (gemm) {
         int startG = offset / 4;
@@ -522,20 +522,34 @@ static void buildDelta(generator* g, operation* ops, int* n, int L, int gemm, in
         int pushDn[] = {m, d->nV, d->nQk, realM, act};
         addOp(ops, n, "GatedDeltaNet-GEMM.spv", L, dnBufs, 11, pushDn, 5, d->nV, 1);
     } else {
-        int rpb = getenv("PUMICE_GDN_RPB") != NULL ? atoi(getenv("PUMICE_GDN_RPB")) : (isQ4arch(g) ? 16 : 0);
-        if (rpb > 0 && rpb < d->dim) {
-            int blocks = (d->dim + rpb - 1) / rpb;
+        int split2 = isQ4arch(g) && d->dim == 128 && getenv("PUMICE_GDN_OLD") == NULL;
+        if (split2) {
+            int rpb = 32;
+            int blocks = d->dim / rpb;
             buffer sBufs[12];
             for (int b = 0; b < 11; b++) sBufs[b] = dnBufs[b];
             sBufs[11] = st->gdnNormSum;
             int pushDn[] = {d->nV, d->nQk, d->dim, act, rpb, blocks};
-            addOp(ops, n, "GatedDeltaNet-Split.spv", L, sBufs, 12, pushDn, 6, d->nV, blocks);
+            addOp(ops, n, "GatedDeltaNet-Split2.spv", L, sBufs, 12, pushDn, 6, d->nV, blocks);
             buffer nBufs[4] = {st->yGated, st->zProj, w->attnNorm[L], st->gdnNormSum};
             int pushN[] = {d->nV, d->dim, blocks, act};
             addOp(ops, n, "GatedDeltaNet-Norm.spv", L, nBufs, 4, pushN, 4, (d->nV * d->dim + 255) / 256, 1);
         } else {
-            int pushDn[] = {d->nV, d->nQk, d->dim, act};
-            addOp(ops, n, "GatedDeltaNet.spv", L, dnBufs, 11, pushDn, 4, d->nV, 1);
+            int rpb = getenv("PUMICE_GDN_RPB") != NULL ? atoi(getenv("PUMICE_GDN_RPB")) : (isQ4arch(g) ? 16 : 0);
+            if (rpb > 0 && rpb < d->dim) {
+                int blocks = (d->dim + rpb - 1) / rpb;
+                buffer sBufs[12];
+                for (int b = 0; b < 11; b++) sBufs[b] = dnBufs[b];
+                sBufs[11] = st->gdnNormSum;
+                int pushDn[] = {d->nV, d->nQk, d->dim, act, rpb, blocks};
+                addOp(ops, n, "GatedDeltaNet-Split.spv", L, sBufs, 12, pushDn, 6, d->nV, blocks);
+                buffer nBufs[4] = {st->yGated, st->zProj, w->attnNorm[L], st->gdnNormSum};
+                int pushN[] = {d->nV, d->dim, blocks, act};
+                addOp(ops, n, "GatedDeltaNet-Norm.spv", L, nBufs, 4, pushN, 4, (d->nV * d->dim + 255) / 256, 1);
+            } else {
+                int pushDn[] = {d->nV, d->nQk, d->dim, act};
+                addOp(ops, n, "GatedDeltaNet.spv", L, dnBufs, 11, pushDn, 4, d->nV, 1);
+            }
         }
     }
 
@@ -556,12 +570,9 @@ static void buildMoe(generator* g, operation* ops, int* n, int L, int m, buffer 
         buffer lBufs[3] = {st->h, w->router[L], st->gemvPartial};
         int lPush[3] = {d->experts, d->K, chunks};
         addOp(ops, n, "Router-Logits-SplitK.spv", L, lBufs, 3, lPush, 3, chunks, 1);
-        buffer sBufs[2] = {st->gemvPartial, st->moeLogits};
-        int sPush[2] = {d->experts, chunks};
-        addOp(ops, n, "Reduce-Sum.spv", L, sBufs, 2, sPush, 2, (d->experts + 255) / 256, 1);
-        buffer fBufs[7] = {st->moeLogits, st->h, w->sharedGate[L], st->moeIds, st->moeWeights, st->moeSharedW, st->moeXn};
-        int fPush[3] = {d->experts, d->K, slots};
-        addOp(ops, n, "Router-Finalize-Q4.spv", L, fBufs, 7, fPush, 3, 1, 1);
+        buffer fBufs[7] = {st->gemvPartial, st->h, w->sharedGate[L], st->moeIds, st->moeWeights, st->moeSharedW, st->moeXn};
+        int fPush[4] = {d->experts, d->K, slots, chunks};
+        addOp(ops, n, "Router-Finalize-Q4.spv", L, fBufs, 7, fPush, 4, 1, 1);
     } else {
         buffer rtBufs[8];
         rtBufs[0] = st->h;
@@ -755,18 +766,20 @@ static void addHcUp(generator* g, operation* ops, int* n, buffer d, buffer wt, b
 
 static void addHcDown(generator* g, operation* ops, int* n, buffer x, const tensor* wt, buffer out, int K, int N, int m) {
     if (wt->q != QUANT_FP16) {
+        int q4 = quant_is_q4(wt->q);
+        int al = q4 ? 32 : 16;
         if (m == 1 && N <= 512) {
             int xg = (N + 255) / 256;
-            int maxChunks = (int)((int64_t)4 * K / N);
+            int maxChunks = (int)((int64_t)64 * 1024 / N);
             int chunks = 64 / xg;
             if (chunks < 1) chunks = 1;
             if (chunks > maxChunks) chunks = maxChunks;
-            int step = ((K + chunks - 1) / chunks + 15) / 16 * 16;
+            int step = ((K + chunks - 1) / chunks + al - 1) / al * al;
             chunks = (K + step - 1) / step;
             if (chunks >= 2) {
                 buffer sbufs[4] = {x, wt->data, g->st.gemvPartial, wt->scale};
                 int spush[3] = {K, N, chunks};
-                addOp(ops, n, "MatVec-Q8-SplitK.spv", -1, sbufs, 4, spush, 3, xg, chunks);
+                addOp(ops, n, q4 ? "MatVec-Q4-SplitK.spv" : "MatVec-Q8-SplitK.spv", -1, sbufs, 4, spush, 3, xg, chunks);
                 buffer rbufs[2] = {g->st.gemvPartial, out};
                 int rpush[2] = {N, chunks};
                 addOp(ops, n, "Reduce-Sum.spv", -1, rbufs, 2, rpush, 2, (N + 255) / 256, 1);
@@ -775,7 +788,7 @@ static void addHcDown(generator* g, operation* ops, int* n, buffer x, const tens
         }
         buffer bufs[4] = {x, wt->data, out, wt->scale};
         int push[2] = {K, N};
-        addOp(ops, n, "MatVec-Q8.spv", -1, bufs, 4, push, 2, (N + 255) / 256, m);
+        addOp(ops, n, q4 ? "MatVec-Q4.spv" : "MatVec-Q8.spv", -1, bufs, 4, push, 2, (N + 255) / 256, m);
         return;
     }
     addMatVec(g, ops, n, x, wt->data, out, K, N, m);
@@ -783,9 +796,10 @@ static void addHcDown(generator* g, operation* ops, int* n, buffer x, const tens
 
 static void addHcUpAny(generator* g, operation* ops, int* n, buffer d, const tensor* wt, buffer out, int K, int N, int hc, int dOff, int dStride, int m) {
     if (wt->q != QUANT_FP16) {
+        int q4 = quant_is_q4(wt->q);
         buffer bufs[4] = {d, wt->data, out, wt->scale};
         int push[5] = {K, N, hc, dOff, dStride};
-        addOp(ops, n, "HcUp-Q8.spv", -1, bufs, 4, push, 5, (N + 255) / 256, m);
+        addOp(ops, n, q4 ? "HcUp-Q4.spv" : "HcUp-Q8.spv", -1, bufs, 4, push, 5, (N + 255) / 256, m);
         return;
     }
     addHcUp(g, ops, n, d, wt->data, out, K, N, hc, dOff, dStride, m);
@@ -826,19 +840,21 @@ static void addCopy(generator* g, operation* ops, int* n, buffer src, buffer dst
     addOp(ops, n, "Copy.spv", -1, bufs, 2, push, 1, (count + 255) / 256, 1);
 }
 
-static void addIdxProj(generator* g, operation* ops, int* n, buffer x, buffer w, buffer o, int m, int K, int N, int outOff, int usePos) {
+static void addIdxProj(generator* g, operation* ops, int* n, buffer x, const tensor* wt, buffer o, int m, int K, int N, int outOff, int usePos) {
+    int q8 = (wt->q != QUANT_FP16);
     if (m == 1 && N <= 1024) {
+        int al = q8 ? 16 : 8;
         int xg = (N + 255) / 256;
         int maxChunks = (int)((int64_t)4 * K / N);
         int chunks = 64 / xg;
         if (chunks < 1) chunks = 1;
         if (chunks > maxChunks) chunks = maxChunks;
-        int step = ((K + chunks - 1) / chunks + 7) / 8 * 8;
+        int step = ((K + chunks - 1) / chunks + al - 1) / al * al;
         chunks = (K + step - 1) / step;
         if (chunks >= 2) {
-            buffer sbufs[3] = {x, w, g->st.gemvPartial};
+            buffer sbufs[4] = {x, wt->data, g->st.gemvPartial, wt->scale};
             int spush[3] = {K, N, chunks};
-            addOp(ops, n, "MatVec-FP16-SplitK.spv", -1, sbufs, 3, spush, 3, xg, chunks);
+            addOp(ops, n, q8 ? "MatVec-Q8-SplitK.spv" : "MatVec-FP16-SplitK.spv", -1, sbufs, q8 ? 4 : 3, spush, 3, xg, chunks);
             if (usePos) {
                 buffer rbufs[3] = {g->st.gemvPartial, o, g->st.position};
                 int rpush[2] = {N, chunks};
@@ -851,9 +867,9 @@ static void addIdxProj(generator* g, operation* ops, int* n, buffer x, buffer w,
             return;
         }
     }
-    buffer bufs[4] = {x, w, o, g->st.position};
+    buffer bufs[5] = {x, wt->data, o, g->st.position, wt->scale};
     int push[6] = {m, K, N, outOff, usePos, g->dims->maxCtx};
-    addOp(ops, n, "IdxProj.spv", -1, bufs, 4, push, 6, (N + 255) / 256, m);
+    addOp(ops, n, q8 ? "IdxProj-Q8.spv" : "IdxProj.spv", -1, bufs, q8 ? 5 : 4, push, 6, (N + 255) / 256, m);
 }
 
 static void addIdxNormRope(generator* g, operation* ops, int* n, buffer q, buffer gamma, int m, int basePos, int usePos) {

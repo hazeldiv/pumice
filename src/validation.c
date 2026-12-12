@@ -680,7 +680,7 @@ static void validateGdn(session s, int VH, int QK, int DIM) {
     float* Sinit = (float*)malloc(sizeof(float) * stateN);
     memcpy(Sinit, S0, sizeof(float) * stateN);
 
-    int rpb = 4, blocks = (DIM + rpb - 1) / rpb;
+    int rpb = 32, blocks = (DIM + rpb - 1) / rpb;
     float* y1 = (float*)calloc((size_t)VH * DIM, sizeof(float));
     float* y2 = (float*)calloc((size_t)VH * DIM, sizeof(float));
     float* S1 = (float*)malloc(sizeof(float) * stateN);
@@ -710,15 +710,15 @@ static void validateGdn(session s, int VH, int QK, int DIM) {
 
     buffer b2[12] = {qb, kb, vb, ab, bb, sb2, yb2, zb, wb, alb, dtb, nsb};
     int p2[6] = {VH, QK, DIM, 1, rpb, blocks};
-    runOp(s, "GatedDeltaNet-Split.spv", b2, 12, p2, 6, VH, blocks);
+    runOp(s, "GatedDeltaNet-Split2.spv", b2, 12, p2, 6, VH, blocks);
     buffer nb[4] = {yb2, zb, wb, nsb};
     int pn[4] = {VH, DIM, blocks, 1};
     runOp(s, "GatedDeltaNet-Norm.spv", nb, 4, pn, 4, (VH * DIM + 255) / 256, 1);
     readBuffer(s.dev.device, s.dev.physicalDevice, s.dev.queue, yb2, y2);
     readBuffer(s.dev.device, s.dev.physicalDevice, s.dev.queue, sb2, S2);
 
-    reportMaxErr("Qwen4 GdnSplit y", y2, y1, VH * DIM);
-    reportMaxErr("Qwen4 GdnSplit state", S2, S1, stateN);
+    reportMaxErr("Qwen4 GdnSplit2 y", y2, y1, VH * DIM);
+    reportMaxErr("Qwen4 GdnSplit2 state", S2, S1, stateN);
 
     free(Q); free(K); free(V); free(aRaw); free(bRaw); free(z); free(wnorm); free(aLog); free(dtB);
     free(S0); free(Sinit); free(y1); free(y2); free(S1); free(S2); free(ns);
@@ -729,14 +729,15 @@ static void validateGdn(session s, int VH, int QK, int DIM) {
     destroyBuffer(s.dev.device, yb2); destroyBuffer(s.dev.device, nsb);
 }
 
-static void validateHcQ8(session s, int K, int N) {
-    QuantType q = QUANT_Q8_256;
-    int block = quant_block(q);
+static void validateHcMatVec(session s, int K, int N, QuantType q) {
+    int q4 = quant_is_q4(q);
+    const char* tag = q4 ? "Q4" : "Q8";
     float* x = getData(601, 1, K);
     float* W = getData(602, K, N);
-    QuantizedData qd = quantizeDataQ8(W, K, N, q);
+    QuantizedData qd = q4 ? quantizeDataQ4(W, K, N, q) : quantizeDataQ8(W, K, N, q);
     int scaleCount = (int)quant_scale_count(q, K, N);
-    uint8_t* tw = (uint8_t*)malloc((size_t)K * N);
+    int dataBytes = q4 ? K * N / 2 : K * N;
+    uint8_t* tw = (uint8_t*)malloc((size_t)dataBytes);
     transpose_block16(qd.data, tw, K, N, q);
     uint16_t* sc = (uint16_t*)malloc(sizeof(uint16_t) * scaleCount);
     for (int i = 0; i < scaleCount; i++) sc[i] = float_to_fp16(qd.scale[i]);
@@ -744,33 +745,33 @@ static void validateHcQ8(session s, int K, int N) {
     float* ref = (float*)calloc((size_t)N, sizeof(float));
     for (int n = 0; n < N; n++) {
         double acc = 0.0;
-        for (int k = 0; k < K; k++) {
-            int8_t wv = (int8_t)qd.data[(size_t)k * N + n];
-            acc += (double)x[k] * ((float)wv * qd.scale[(k / block) * N + n]);
-        }
+        for (int k = 0; k < K; k++) acc += (double)x[k] * dequant_weight(&qd, k, n);
         ref[n] = (float)acc;
     }
 
     buffer xb = makeBuffer(s, x, (int64_t)K * 4);
-    buffer wb = makeBuffer(s, tw, (int64_t)K * N);
+    buffer wb = makeBuffer(s, tw, (int64_t)dataBytes);
     buffer sb = makeBuffer(s, sc, (int64_t)sizeof(uint16_t) * scaleCount);
 
     float* out = (float*)calloc((size_t)N, sizeof(float));
     buffer ob = makeBuffer(s, out, (int64_t)N * 4);
     buffer bufs[4] = {xb, wb, ob, sb};
     int push[2] = {K, N};
-    runOp(s, "MatVec-Q8.spv", bufs, 4, push, 2, (N + 255) / 256, 1);
+    char shader[64];
+    snprintf(shader, sizeof(shader), "MatVec-%s.spv", tag);
+    runOp(s, shader, bufs, 4, push, 2, (N + 255) / 256, 1);
     readBuffer(s.dev.device, s.dev.physicalDevice, s.dev.queue, ob, out);
     char name[64];
-    snprintf(name, sizeof(name), "Qwen4 MatVecQ8 K=%d N=%d", K, N);
+    snprintf(name, sizeof(name), "Qwen4 MatVec%s K=%d N=%d", tag, K, N);
     reportMaxErr(name, out, ref, N);
 
+    int al = q4 ? 32 : 16;
     int xg = (N + 255) / 256;
     int maxChunks = (int)((int64_t)4 * K / N);
     int chunks = 64 / xg;
     if (chunks < 1) chunks = 1;
     if (chunks > maxChunks) chunks = maxChunks;
-    int step = ((K + chunks - 1) / chunks + 15) / 16 * 16;
+    int step = ((K + chunks - 1) / chunks + al - 1) / al * al;
     chunks = (K + step - 1) / step;
     float* part = (float*)calloc((size_t)chunks * N, sizeof(float));
     float* outs = (float*)calloc((size_t)N, sizeof(float));
@@ -778,12 +779,13 @@ static void validateHcQ8(session s, int K, int N) {
     buffer osb = makeBuffer(s, outs, (int64_t)N * 4);
     buffer sbufs[4] = {xb, wb, pb, sb};
     int spush[3] = {K, N, chunks};
-    runOp(s, "MatVec-Q8-SplitK.spv", sbufs, 4, spush, 3, xg, chunks);
+    snprintf(shader, sizeof(shader), "MatVec-%s-SplitK.spv", tag);
+    runOp(s, shader, sbufs, 4, spush, 3, xg, chunks);
     buffer rbufs[2] = {pb, osb};
     int rpush[2] = {N, chunks};
     runOp(s, "Reduce-Sum.spv", rbufs, 2, rpush, 2, (N + 255) / 256, 1);
     readBuffer(s.dev.device, s.dev.physicalDevice, s.dev.queue, osb, outs);
-    snprintf(name, sizeof(name), "Qwen4 MatVecQ8Split K=%d N=%d", K, N);
+    snprintf(name, sizeof(name), "Qwen4 MatVec%sSplit K=%d N=%d", tag, K, N);
     reportMaxErr(name, outs, ref, N);
 
     free(x); free(W); free(qd.data); free(qd.scale); free(tw); free(sc); free(ref);
@@ -792,14 +794,15 @@ static void validateHcQ8(session s, int K, int N) {
     destroyBuffer(s.dev.device, ob); destroyBuffer(s.dev.device, pb); destroyBuffer(s.dev.device, osb);
 }
 
-static void validateHcUpQ8(session s, int K, int N, int hc) {
-    QuantType q = QUANT_Q8_256;
-    int block = quant_block(q);
+static void validateHcUp(session s, int K, int N, int hc, QuantType q) {
+    int q4 = quant_is_q4(q);
+    const char* tag = q4 ? "Q4" : "Q8";
     float* d = getData(611, 1, K);
     float* W = getData(612, K, N);
-    QuantizedData qd = quantizeDataQ8(W, K, N, q);
+    QuantizedData qd = q4 ? quantizeDataQ4(W, K, N, q) : quantizeDataQ8(W, K, N, q);
     int scaleCount = (int)quant_scale_count(q, K, N);
-    uint8_t* tw = (uint8_t*)malloc((size_t)K * N);
+    int dataBytes = q4 ? K * N / 2 : K * N;
+    uint8_t* tw = (uint8_t*)malloc((size_t)dataBytes);
     transpose_block16(qd.data, tw, K, N, q);
     uint16_t* sc = (uint16_t*)malloc(sizeof(uint16_t) * scaleCount);
     for (int i = 0; i < scaleCount; i++) sc[i] = float_to_fp16(qd.scale[i]);
@@ -812,24 +815,23 @@ static void validateHcUpQ8(session s, int K, int N, int hc) {
     float* ref = (float*)calloc((size_t)N, sizeof(float));
     for (int n = 0; n < N; n++) {
         double acc = 0.0;
-        for (int k = 0; k < K; k++) {
-            int8_t wv = (int8_t)qd.data[(size_t)k * N + n];
-            acc += (double)t[k] * ((float)wv * qd.scale[(k / block) * N + n]);
-        }
+        for (int k = 0; k < K; k++) acc += (double)t[k] * dequant_weight(&qd, k, n);
         ref[n] = (float)acc;
     }
 
     buffer db = makeBuffer(s, d, (int64_t)K * 4);
-    buffer wb = makeBuffer(s, tw, (int64_t)K * N);
+    buffer wb = makeBuffer(s, tw, (int64_t)dataBytes);
     buffer sb = makeBuffer(s, sc, (int64_t)sizeof(uint16_t) * scaleCount);
     float* out = (float*)calloc((size_t)N, sizeof(float));
     buffer ob = makeBuffer(s, out, (int64_t)N * 4);
     buffer bufs[4] = {db, wb, ob, sb};
     int push[5] = {K, N, hc, 0, K};
-    runOp(s, "HcUp-Q8.spv", bufs, 4, push, 5, (N + 255) / 256, 1);
+    char shader[64];
+    snprintf(shader, sizeof(shader), "HcUp-%s.spv", tag);
+    runOp(s, shader, bufs, 4, push, 5, (N + 255) / 256, 1);
     readBuffer(s.dev.device, s.dev.physicalDevice, s.dev.queue, ob, out);
     char name[64];
-    snprintf(name, sizeof(name), "Qwen4 HcUpQ8 K=%d N=%d", K, N);
+    snprintf(name, sizeof(name), "Qwen4 HcUp%s K=%d N=%d", tag, K, N);
     reportMaxErr(name, out, ref, N);
 
     free(d); free(W); free(qd.data); free(qd.scale); free(tw); free(sc); free(t); free(ref); free(out);
@@ -851,17 +853,32 @@ void validation(void) {
         printf("cooperative matrix not available; skipping coopmat tests\n");
     }
 
+    clearDescriptorCache(s.dev.device);
     validateQwen4(s);
+    clearDescriptorCache(s.dev.device);
     validateIndexer(s);
+    clearDescriptorCache(s.dev.device);
     validateMatVec(s, 8192, 260);
+    clearDescriptorCache(s.dev.device);
     validateMatVec(s, 8192, 256);
+    clearDescriptorCache(s.dev.device);
     validateMatVec(s, 2048, 260);
+    clearDescriptorCache(s.dev.device);
     validateLmHeadQ8(s, 2048, 4096);
+    clearDescriptorCache(s.dev.device);
     validateGdn(s, 2, 1, 128);
+    clearDescriptorCache(s.dev.device);
     validateGdn(s, 4, 2, 128);
-    validateHcQ8(s, 8192, 260);
-    validateHcQ8(s, 256, 512);
-    validateHcUpQ8(s, 256, 512, 4);
+    clearDescriptorCache(s.dev.device);
+    validateHcMatVec(s, 8192, 260, QUANT_Q8_256);
+    clearDescriptorCache(s.dev.device);
+    validateHcMatVec(s, 8192, 260, QUANT_Q4_256);
+    clearDescriptorCache(s.dev.device);
+    validateHcMatVec(s, 256, 512, QUANT_Q4_256);
+    clearDescriptorCache(s.dev.device);
+    validateHcUp(s, 256, 512, 4, QUANT_Q8_256);
+    clearDescriptorCache(s.dev.device);
+    validateHcUp(s, 256, 512, 4, QUANT_Q4_256);
 
     destroySession(s);
 }

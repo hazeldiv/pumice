@@ -1,0 +1,120 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#define TS 256
+#define HEAD_DIM 128
+#define RPB 32
+#define KPT 16
+#define TPR 8
+
+layout(local_size_x = TS, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Dimensions {
+    uint v_heads;
+    uint qk_heads;
+    uint head_dim;
+    uint act;
+    uint rowsPerBlock;
+    uint blocks;
+} param;
+
+layout(set = 0, binding = 0) readonly buffer QBuffer { float Q[]; };
+layout(set = 0, binding = 1) readonly buffer KBuffer { float K[]; };
+layout(set = 0, binding = 2) readonly buffer VBuffer { float V[]; };
+layout(set = 0, binding = 3) readonly buffer ARawBuffer { float aRaw[]; };
+layout(set = 0, binding = 4) readonly buffer BRawBuffer { float bRaw[]; };
+layout(set = 0, binding = 5) buffer StateBuffer { vec4 S[]; };
+layout(set = 0, binding = 6) buffer YGatedBuffer { float yGated[]; };
+layout(set = 0, binding = 7) readonly restrict buffer ZBuffer { float z[]; };
+layout(set = 0, binding = 8) readonly restrict buffer WeightBuffer { float wnorm[]; };
+layout(set = 0, binding = 9) readonly restrict buffer ALogBuffer { float aLog[]; };
+layout(set = 0, binding = 10) readonly restrict buffer DtBiasBuffer { float dtBias[]; };
+layout(set = 0, binding = 11) writeonly buffer NormSumBuffer { float normSum[]; };
+
+shared vec4 k4[HEAD_DIM / 4];
+shared vec4 q4[HEAD_DIM / 4];
+shared float sh_vh[RPB][TPR];
+shared float sh_y0[RPB][TPR];
+shared float vh_r[RPB];
+shared float y0_r[RPB];
+shared float y_r[RPB];
+shared float red[TS];
+shared float k_inv;
+shared float q_inv;
+shared float kq_dot_sh;
+shared float alpha_sh;
+shared float beta_sh;
+
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x;
+    uint blk = gl_WorkGroupID.y;
+    uint qk = h * param.qk_heads / param.v_heads;
+    uint rl = i / TPR;
+    uint lane8 = i % TPR;
+    uint r = blk * RPB + rl;
+
+    if (i < HEAD_DIM / 4) {
+        uint b = qk * HEAD_DIM + i * 4;
+        k4[i] = vec4(K[b], K[b+1], K[b+2], K[b+3]);
+        q4[i] = vec4(Q[b], Q[b+1], Q[b+2], Q[b+3]);
+    }
+    barrier();
+    if (i == 0u) {
+        float ks = 0.0, qs = 0.0;
+        for (uint j = 0; j < HEAD_DIM / 4; j++) { ks += dot(k4[j], k4[j]); qs += dot(q4[j], q4[j]); }
+        k_inv = inversesqrt(ks + 1e-6);
+        q_inv = inversesqrt(qs + 1e-6) * (1.0 / sqrt(float(HEAD_DIM)));
+    }
+    barrier();
+    if (i < HEAD_DIM / 4) { k4[i] *= k_inv; q4[i] *= q_inv; }
+    barrier();
+    if (i == 0u) {
+        float kq = 0.0;
+        for (uint j = 0; j < HEAD_DIM / 4; j++) kq += dot(k4[j], q4[j]);
+        kq_dot_sh = kq;
+        float g = -exp(aLog[h]) * log(1.0 + exp(aRaw[h] + dtBias[h]));
+        alpha_sh = exp(g);
+        beta_sh = 1.0 / (1.0 + exp(-bRaw[h]));
+    }
+    barrier();
+
+    float alpha = alpha_sh, beta = beta_sh, kq_dot = kq_dot_sh;
+    uint kb = lane8 * (KPT / 4);
+    uint base4 = h * (HEAD_DIM * HEAD_DIM / 4) + r * (HEAD_DIM / 4) + kb;
+
+    vec4 s0 = S[base4], s1 = S[base4 + 1], s2 = S[base4 + 2], s3 = S[base4 + 3];
+    vec4 vh = s0 * k4[kb] + s1 * k4[kb+1] + s2 * k4[kb+2] + s3 * k4[kb+3];
+    vec4 yv = s0 * q4[kb] + s1 * q4[kb+1] + s2 * q4[kb+2] + s3 * q4[kb+3];
+    sh_vh[rl][lane8] = vh.x + vh.y + vh.z + vh.w;
+    sh_y0[rl][lane8] = yv.x + yv.y + yv.z + yv.w;
+    barrier();
+
+    if (lane8 == 0u) {
+        float sv = 0.0, sy = 0.0;
+        for (uint t = 0; t < TPR; t++) { sv += sh_vh[rl][t]; sy += sh_y0[rl][t]; }
+        vh_r[rl] = sv;
+        y0_r[rl] = sy;
+    }
+    barrier();
+
+    float vv = V[h * HEAD_DIM + r];
+    float delta = vv - alpha * vh_r[rl];
+    float bd = beta * delta;
+    S[base4]     = alpha * s0 + bd * k4[kb];
+    S[base4 + 1] = alpha * s1 + bd * k4[kb+1];
+    S[base4 + 2] = alpha * s2 + bd * k4[kb+2];
+    S[base4 + 3] = alpha * s3 + bd * k4[kb+3];
+    float y = alpha * y0_r[rl] + beta * delta * kq_dot;
+    if (lane8 == 0u) { yGated[h * HEAD_DIM + r] = y; y_r[rl] = y * y; }
+    barrier();
+
+    float sy = (lane8 == 0u) ? y_r[rl] : 0.0;
+    red[i] = sy;
+    barrier();
+    for (uint st = TS / 2u; st > 0u; st >>= 1u) {
+        if (i < st) red[i] += red[i + st];
+        barrier();
+    }
+    if (i == 0u) normSum[h * param.blocks + blk] = red[0];
+}
