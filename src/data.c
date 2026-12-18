@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#include <windows.h>
 #include "../include/data.h"
 
 float get_pseudo_random(int i, int j, int seed) {
@@ -183,12 +184,87 @@ QuantizedData quantizeDataQ4(const float* A, int M, int N, QuantType q) {
     return qd;
 }
 
-void transpose(const float* src, float* dest, int m, int n) {
-    for (int i = 0; i < m; i++) {
-        for (int j = 0; j < n; j++) {
-            dest[j * m + i] = src[i * n + j];
+typedef struct {
+    const float* src;
+    float* dest;
+    int m;
+    int n;
+    int destStride;
+    int destOffset;
+    int j0;
+    int j1;
+} transpose_task;
+
+static void transposeRange(transpose_task* t) {
+    const int B = 64;
+    for (int j0 = t->j0; j0 < t->j1; j0 += B) {
+        int j1 = j0 + B;
+        if (j1 > t->j1) j1 = t->j1;
+        for (int k0 = 0; k0 < t->n; k0 += B) {
+            int k1 = k0 + B;
+            if (k1 > t->n) k1 = t->n;
+            for (int k = k0; k < k1; k++) {
+                float* d = t->dest + (size_t)k * (size_t)t->destStride + t->destOffset + j0;
+                for (int j = j0; j < j1; j++) d[j - j0] = t->src[(size_t)j * (size_t)t->n + k];
+            }
         }
     }
+}
+
+static DWORD WINAPI transposeThread(LPVOID p) {
+    transposeRange((transpose_task*)p);
+    return 0;
+}
+
+void transposeInto(const float* src, float* dest, int srcRows, int srcCols, int destStride, int destOffset) {
+    if (srcRows <= 0 || srcCols <= 0) return;
+    enum { MAX_THREADS = 12 };
+    const int B = 64;
+    int jtiles = (srcRows + B - 1) / B;
+    int threads = 0;
+    if ((int64_t)srcRows * srcCols >= 262144 && jtiles > 1) {
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        threads = (int)si.dwNumberOfProcessors;
+        if (threads < 1) threads = 1;
+        if (threads > MAX_THREADS) threads = MAX_THREADS;
+        if (threads > jtiles) threads = jtiles;
+    }
+    if (threads <= 1) {
+        transpose_task t = {src, dest, srcRows, srcCols, destStride, destOffset, 0, srcRows};
+        transposeRange(&t);
+        return;
+    }
+    HANDLE handles[MAX_THREADS];
+    transpose_task tasks[MAX_THREADS];
+    int used = 0;
+    for (int i = 0; i < threads; i++) {
+        int c0 = i * jtiles / threads;
+        int c1 = (i + 1) * jtiles / threads;
+        if (c0 == c1) continue;
+        tasks[used].src = src;
+        tasks[used].dest = dest;
+        tasks[used].m = srcRows;
+        tasks[used].n = srcCols;
+        tasks[used].destStride = destStride;
+        tasks[used].destOffset = destOffset;
+        tasks[used].j0 = c0 * B;
+        tasks[used].j1 = c1 * B;
+        if (tasks[used].j1 > srcRows) tasks[used].j1 = srcRows;
+        handles[used] = CreateThread(NULL, 0, transposeThread, &tasks[used], 0, NULL);
+        if (handles[used] == NULL) transposeRange(&tasks[used]);
+        used++;
+    }
+    for (int i = 0; i < used; i++) {
+        if (handles[i] != NULL) {
+            WaitForSingleObject(handles[i], INFINITE);
+            CloseHandle(handles[i]);
+        }
+    }
+}
+
+void transpose(const float* src, float* dest, int m, int n) {
+    transposeInto(src, dest, m, n, m, 0);
 }
 
 void transpose_block16(const uint8_t* input, uint8_t* output, int M, int N, QuantType q) {

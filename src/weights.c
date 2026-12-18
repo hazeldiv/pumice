@@ -229,6 +229,157 @@ static uint16_t* scaleToFp16(const float* src, int count) {
     return dst;
 }
 
+static int conversionThreads(void) {
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    int n = (int)si.dwNumberOfProcessors;
+    if (n < 1) n = 1;
+    if (n > 12) n = 12;
+    return n;
+}
+
+typedef struct {
+    const float* mat;
+    uint8_t* data;
+    uint16_t* scale;
+    int rows;
+    int cols;
+    int block;
+    int groups;
+    int unit;
+    int isQ8;
+    float wscale;
+    float div;
+    int tileBegin;
+    int tileEnd;
+} quant_block_task;
+
+static void quantizeBlocksRange(quant_block_task* t) {
+    const int tile = 128;
+    float vals[32 * 128];
+    float mx[128];
+    float inv[128];
+    for (int ti = t->tileBegin; ti < t->tileEnd; ti++) {
+        int n0 = ti * tile;
+        int tn = t->cols - n0;
+        if (tn > tile) tn = tile;
+        for (int g = 0; g < t->groups; g++) {
+            int k0 = g * t->block;
+            int k1 = k0 + t->block;
+            if (k1 > t->rows) k1 = t->rows;
+            for (int j = 0; j < tn; j++) mx[j] = 0.0f;
+            for (int k = k0; k < k1; k++) {
+                const float* row = t->mat + (size_t)k * t->cols + n0;
+                for (int j = 0; j < tn; j++) {
+                    float av = fabsf(row[j]);
+                    if (av > mx[j]) mx[j] = av;
+                }
+            }
+            for (int j = 0; j < tn; j++) {
+                float s = mx[j] > 0.0f ? mx[j] / t->div : 1.0f;
+                inv[j] = 1.0f / s;
+                t->scale[(size_t)g * t->cols + n0 + j] = float_to_fp16(s * t->wscale);
+            }
+            for (int kb = k0; kb < k1; kb += t->unit) {
+                int nr = k1 - kb;
+                if (nr > t->unit) nr = t->unit;
+                for (int r = 0; r < nr; r++) {
+                    const float* row = t->mat + (size_t)(kb + r) * t->cols + n0;
+                    float* dst = vals + (size_t)r * tile;
+                    for (int j = 0; j < tn; j++) dst[j] = row[j];
+                }
+                size_t blockRow = (size_t)(kb / t->unit);
+                for (int j = 0; j < tn; j++) {
+                    uint8_t out[16];
+                    float iv = inv[j];
+                    if (t->isQ8) {
+                        for (int r = 0; r < 16; r++) {
+                            int q = 0;
+                            if (r < nr) {
+                                q = (int)lrintf(vals[(size_t)r * tile + j] * iv);
+                                if (q > 127) q = 127;
+                                if (q < -127) q = -127;
+                            }
+                            out[r] = (uint8_t)(int8_t)q;
+                        }
+                    } else {
+                        for (int i = 0; i < 16; i++) {
+                            int r0 = i * 2;
+                            int r1 = r0 + 1;
+                            int q0 = 0;
+                            int q1 = 0;
+                            if (r0 < nr) {
+                                q0 = (int)lrintf(vals[(size_t)r0 * tile + j] * iv);
+                                if (q0 > 7) q0 = 7;
+                                if (q0 < -7) q0 = -7;
+                            }
+                            if (r1 < nr) {
+                                q1 = (int)lrintf(vals[(size_t)r1 * tile + j] * iv);
+                                if (q1 > 7) q1 = 7;
+                                if (q1 < -7) q1 = -7;
+                            }
+                            out[i] = (uint8_t)(((uint8_t)q0 & 0x0F) | (((uint8_t)q1 & 0x0F) << 4));
+                        }
+                    }
+                    memcpy(t->data + ((blockRow * (size_t)t->cols + (size_t)(n0 + j)) * 16), out, 16);
+                }
+            }
+        }
+    }
+}
+
+static DWORD WINAPI quantBlocksThread(LPVOID p) {
+    quantizeBlocksRange((quant_block_task*)p);
+    return 0;
+}
+
+static void quantizeFloatsToBlocks(const float* mat, int rows, int cols, QuantType q, float wscale, uint8_t* data, uint16_t* scale) {
+    int isQ8 = quant_is_q8(q);
+    int block = quant_block(q);
+    quant_block_task base;
+    base.mat = mat;
+    base.data = data;
+    base.scale = scale;
+    base.rows = rows;
+    base.cols = cols;
+    base.block = block;
+    base.groups = (rows + block - 1) / block;
+    base.unit = isQ8 ? 16 : 32;
+    base.isQ8 = isQ8;
+    base.wscale = wscale;
+    base.div = isQ8 ? 127.0f : 7.0f;
+    int tiles = (cols + 127) / 128;
+    int threads = conversionThreads();
+    if (threads > tiles) threads = tiles;
+    if ((int64_t)rows * cols < 262144) threads = 1;
+    if (threads <= 1) {
+        base.tileBegin = 0;
+        base.tileEnd = tiles;
+        quantizeBlocksRange(&base);
+        return;
+    }
+    HANDLE handles[12];
+    quant_block_task tasks[12];
+    int used = 0;
+    for (int i = 0; i < threads; i++) {
+        int begin = i * tiles / threads;
+        int end = (i + 1) * tiles / threads;
+        if (begin == end) continue;
+        tasks[used] = base;
+        tasks[used].tileBegin = begin;
+        tasks[used].tileEnd = end;
+        handles[used] = CreateThread(NULL, 0, quantBlocksThread, &tasks[used], 0, NULL);
+        if (handles[used] == NULL) quantizeBlocksRange(&tasks[used]);
+        used++;
+    }
+    for (int i = 0; i < used; i++) {
+        if (handles[i] != NULL) {
+            WaitForSingleObject(handles[i], INFINITE);
+            CloseHandle(handles[i]);
+        }
+    }
+}
+
 static cachedTensor* tensorBuild(const char* name, QuantType q, int rows, int cols, float wscale, const float* mat) {
     int scaleCount = (int)quant_scale_count(q, rows, cols);
     int64_t total = (int64_t)rows * cols;
@@ -242,20 +393,159 @@ static cachedTensor* tensorBuild(const char* name, QuantType q, int rows, int co
         free(w);
         ct = cacheStore(name, q, rows, cols, (uint8_t*)tw, (int)(total * 2), NULL, 0);
     } else {
-        QuantizedData qd = quant_is_q8(q) ? quantizeDataQ8(mat, rows, cols, q) : quantizeDataQ4(mat, rows, cols, q);
-        if (wscale != 1.0f) {
-            for (int i = 0; i < scaleCount; i++) qd.scale[i] *= wscale;
-        }
+        int unit = quant_is_q8(q) ? 16 : 32;
         int dataBytes = quant_is_q8(q) ? rows * cols : rows * cols / 2;
         uint8_t* tw = (uint8_t*)malloc(dataBytes);
-        transpose_block16(qd.data, tw, rows, cols, q);
-        free(qd.data);
-        void* scale = scaleToFp16(qd.scale, scaleCount);
-        free(qd.scale);
-        ct = cacheStore(name, q, rows, cols, tw, dataBytes, scale, scaleCount);
+        if (rows % unit == 0) {
+            uint16_t* scale = (uint16_t*)malloc(sizeof(uint16_t) * scaleCount);
+            quantizeFloatsToBlocks(mat, rows, cols, q, wscale, tw, scale);
+            ct = cacheStore(name, q, rows, cols, tw, dataBytes, scale, scaleCount);
+        } else {
+            QuantizedData qd = quant_is_q8(q) ? quantizeDataQ8(mat, rows, cols, q) : quantizeDataQ4(mat, rows, cols, q);
+            if (wscale != 1.0f) {
+                for (int i = 0; i < scaleCount; i++) qd.scale[i] *= wscale;
+            }
+            transpose_block16(qd.data, tw, rows, cols, q);
+            free(qd.data);
+            void* scale = scaleToFp16(qd.scale, scaleCount);
+            free(qd.scale);
+            ct = cacheStore(name, q, rows, cols, tw, dataBytes, scale, scaleCount);
+        }
     }
     pumiceExportTensor(ct);
     return ct;
+}
+
+static void quantizeBf16ColumnToBlocks(const uint16_t* src, float* vals, int rows, int cols, int n, int block, int isQ8, uint8_t* data, uint16_t* scale) {
+    int groups = (rows + block - 1) / block;
+    int unit = isQ8 ? 16 : 32;
+    float div = isQ8 ? 127.0f : 7.0f;
+    for (int k = 0; k < rows; k++) vals[k] = bf16_to_float(src[k]);
+    for (int g = 0; g < groups; g++) {
+        int k0 = g * block;
+        int k1 = k0 + block;
+        if (k1 > rows) k1 = rows;
+        float mx = 0.0f;
+        for (int k = k0; k < k1; k++) {
+            float av = fabsf(vals[k]);
+            if (av > mx) mx = av;
+        }
+        float s = mx > 0.0f ? mx / div : 1.0f;
+        float inv = 1.0f / s;
+        scale[(size_t)g * cols + n] = float_to_fp16(s);
+        for (int kb = k0; kb < k1; kb += unit) {
+            int nr = k1 - kb;
+            if (nr > unit) nr = unit;
+            uint8_t out[16];
+            if (isQ8) {
+                for (int r = 0; r < 16; r++) {
+                    int q = 0;
+                    if (r < nr) {
+                        q = (int)lrintf(vals[kb + r] * inv);
+                        if (q > 127) q = 127;
+                        if (q < -127) q = -127;
+                    }
+                    out[r] = (uint8_t)(int8_t)q;
+                }
+            } else {
+                for (int i = 0; i < 16; i++) {
+                    int r0 = i * 2;
+                    int r1 = r0 + 1;
+                    int q0 = 0;
+                    int q1 = 0;
+                    if (r0 < nr) {
+                        q0 = (int)lrintf(vals[kb + r0] * inv);
+                        if (q0 > 7) q0 = 7;
+                        if (q0 < -7) q0 = -7;
+                    }
+                    if (r1 < nr) {
+                        q1 = (int)lrintf(vals[kb + r1] * inv);
+                        if (q1 > 7) q1 = 7;
+                        if (q1 < -7) q1 = -7;
+                    }
+                    out[i] = (uint8_t)(((uint8_t)q0 & 0x0F) | (((uint8_t)q1 & 0x0F) << 4));
+                }
+            }
+            memcpy(data + (((size_t)(kb / unit) * (size_t)cols + (size_t)n) * 16), out, 16);
+        }
+    }
+}
+
+typedef struct {
+    const uint16_t* src;
+    uint8_t* data;
+    uint16_t* scale;
+    int rows;
+    int cols;
+    int block;
+    int isQ8;
+    int startCol;
+    int endCol;
+    int failed;
+} bf16_col_task;
+
+static void quantizeBf16ColsRange(bf16_col_task* t) {
+    float* vals = (float*)malloc(sizeof(float) * (size_t)t->rows);
+    if (vals == NULL) {
+        t->failed = 1;
+        return;
+    }
+    for (int n = t->startCol; n < t->endCol; n++) {
+        quantizeBf16ColumnToBlocks(t->src + (size_t)n * (size_t)t->rows, vals, t->rows, t->cols, n, t->block, t->isQ8,
+                                   t->data, t->scale);
+    }
+    free(vals);
+}
+
+static DWORD WINAPI quantizeBf16ColsThread(LPVOID p) {
+    quantizeBf16ColsRange((bf16_col_task*)p);
+    return 0;
+}
+
+static int quantizeBf16ColumnsToBlocks(const uint16_t* src, int rows, int cols, QuantType q, uint8_t* data, uint16_t* scale) {
+    bf16_col_task base;
+    base.src = src;
+    base.data = data;
+    base.scale = scale;
+    base.rows = rows;
+    base.cols = cols;
+    base.block = quant_block(q);
+    base.isQ8 = quant_is_q8(q);
+    base.startCol = 0;
+    base.endCol = cols;
+    base.failed = 0;
+    int chunks = (cols + 3) / 4;
+    int threads = conversionThreads();
+    if (threads > chunks) threads = chunks;
+    if ((int64_t)rows * cols < 262144) threads = 1;
+    if (threads <= 1) {
+        quantizeBf16ColsRange(&base);
+        return !base.failed;
+    }
+    HANDLE handles[12];
+    bf16_col_task tasks[12];
+    int used = 0;
+    for (int i = 0; i < threads; i++) {
+        int c0 = i * chunks / threads;
+        int c1 = (i + 1) * chunks / threads;
+        if (c0 == c1) continue;
+        tasks[used] = base;
+        tasks[used].startCol = c0 * 4;
+        tasks[used].endCol = c1 * 4;
+        if (tasks[used].endCol > cols) tasks[used].endCol = cols;
+        handles[used] = CreateThread(NULL, 0, quantizeBf16ColsThread, &tasks[used], 0, NULL);
+        if (handles[used] == NULL) quantizeBf16ColsRange(&tasks[used]);
+        used++;
+    }
+    int ok = 1;
+    for (int i = 0; i < used; i++) {
+        if (handles[i] != NULL) {
+            WaitForSingleObject(handles[i], INFINITE);
+            CloseHandle(handles[i]);
+        }
+        if (tasks[i].failed) ok = 0;
+    }
+    return ok;
 }
 
 static void countBuffer(const char* name, int layer, buffer b) {
@@ -386,9 +676,7 @@ static float* q4mat(const char* name, int inDim, int outDim) {
         fatal(msg);
     }
     float* eng = (float*)malloc(sizeof(float) * (size_t)inDim * outDim);
-    for (int o = 0; o < outDim; o++) {
-        for (int i = 0; i < inDim; i++) eng[(size_t)i * outDim + o] = src[(size_t)o * inDim + i];
-    }
+    transpose(src, eng, outDim, inDim);
     free(src);
     return eng;
 }
@@ -576,10 +864,16 @@ static float* buildEngineMatrix(const safetensors* sf, const char** hfNames, int
         sizes[i] = (int)t->shape[0];
         total += sizes[i];
     }
-    float* hf = (float*)malloc(sizeof(float) * (size_t)total * engineRows);
+    float* eng = (float*)malloc(sizeof(float) * (size_t)total * engineRows);
     int off = 0;
     for (int i = 0; i < hfCount; i++) {
         const sa_tensor* t = safetensors_find(sf, hfNames[i]);
+        if (t->ndim == 2 && t->shape[0] == sizes[i] && t->shape[1] == engineRows &&
+            (t->dtype == SA_DTYPE_BF16 || t->dtype == SA_DTYPE_F16)) {
+            if (!safetensors_transpose_into_f32(sf, t, sizes[i], engineRows, eng, total, off)) fatal("matrix read error");
+            off += sizes[i];
+            continue;
+        }
         int64_t n = 0;
         float* src = safetensors_load_f32(sf, t, &n);
         if (!src || n != (int64_t)sizes[i] * engineRows) {
@@ -587,13 +881,10 @@ static float* buildEngineMatrix(const safetensors* sf, const char** hfNames, int
             snprintf(buf, sizeof(buf), "matrix length mismatch: %s got=%lld want=%lld", hfNames[i], (long long)n, (long long)sizes[i] * engineRows);
             fatal(buf);
         }
-        memcpy(hf + (size_t)off * engineRows, src, sizeof(float) * n);
+        transposeInto(src, eng, sizes[i], engineRows, total, off);
         free(src);
         off += sizes[i];
     }
-    float* eng = (float*)malloc(sizeof(float) * (size_t)total * engineRows);
-    transpose(hf, eng, total, engineRows);
-    free(hf);
     *outCols = total;
     return eng;
 }
@@ -646,6 +937,105 @@ static float* buildQkvMatrix(const safetensors* sf, const char* qn, const char* 
     return eng;
 }
 
+typedef struct {
+    const char* path;
+    int64_t offset;
+    int V;
+    int K;
+    uint16_t* tw;
+    int startToken;
+    int endToken;
+    int failed;
+} embed_bf16_task;
+
+static void loadEmbedBf16Range(embed_bf16_task* t) {
+    const int chunk = 64;
+    FILE* f = fopen(t->path, "rb");
+    if (f == NULL) {
+        t->failed = 1;
+        return;
+    }
+    size_t cap = (size_t)chunk * (size_t)t->K;
+    uint16_t* raw = (uint16_t*)malloc(sizeof(uint16_t) * cap);
+    uint16_t* conv = (uint16_t*)malloc(sizeof(uint16_t) * cap);
+    if (raw == NULL || conv == NULL) {
+        free(raw);
+        free(conv);
+        fclose(f);
+        t->failed = 1;
+        return;
+    }
+    for (int n0 = t->startToken; n0 < t->endToken; n0 += chunk) {
+        int n = t->endToken - n0;
+        if (n > chunk) n = chunk;
+        int64_t pos = t->offset + (int64_t)n0 * (int64_t)t->K * 2;
+        size_t count = (size_t)n * (size_t)t->K;
+        if (_fseeki64(f, pos, SEEK_SET) != 0 || fread(raw, sizeof(uint16_t), count, f) != count) {
+            t->failed = 1;
+            break;
+        }
+        for (size_t i = 0; i < count; i++) conv[i] = float_to_fp16(bf16_to_float(raw[i]));
+        for (int kb = 0; kb < t->K / 8; kb++) {
+            for (int r = 0; r < n; r++) {
+                memcpy(t->tw + (((size_t)kb * (size_t)t->V + (size_t)(n0 + r)) * 8),
+                       conv + ((size_t)r * (size_t)t->K + (size_t)kb * 8), 8 * sizeof(uint16_t));
+            }
+        }
+    }
+    free(raw);
+    free(conv);
+    fclose(f);
+}
+
+static DWORD WINAPI loadEmbedBf16Thread(LPVOID p) {
+    loadEmbedBf16Range((embed_bf16_task*)p);
+    return 0;
+}
+
+static int loadEmbedBf16Fast(const char* path, int64_t offset, int V, int K, uint16_t* tw) {
+    embed_bf16_task base;
+    base.path = path;
+    base.offset = offset;
+    base.V = V;
+    base.K = K;
+    base.tw = tw;
+    base.startToken = 0;
+    base.endToken = V;
+    base.failed = 0;
+    int chunks = (V + 3) / 4;
+    int threads = conversionThreads();
+    if (threads > chunks) threads = chunks;
+    if ((int64_t)V * K < 262144) threads = 1;
+    if (threads <= 1) {
+        loadEmbedBf16Range(&base);
+        return !base.failed;
+    }
+    HANDLE handles[12];
+    embed_bf16_task tasks[12];
+    int used = 0;
+    for (int i = 0; i < threads; i++) {
+        int c0 = i * chunks / threads;
+        int c1 = (i + 1) * chunks / threads;
+        if (c0 == c1) continue;
+        tasks[used] = base;
+        tasks[used].startToken = c0 * 4;
+        tasks[used].endToken = c1 * 4;
+        if (tasks[used].endToken > V) tasks[used].endToken = V;
+        handles[used] = CreateThread(NULL, 0, loadEmbedBf16Thread, &tasks[used], 0, NULL);
+        if (handles[used] == NULL) loadEmbedBf16Range(&tasks[used]);
+        used++;
+    }
+    int ok = 1;
+    for (int i = 0; i < used; i++) {
+        if (handles[i] != NULL) {
+            WaitForSingleObject(handles[i], INFINITE);
+            CloseHandle(handles[i]);
+        }
+        if (tasks[i].failed) ok = 0;
+    }
+    return ok;
+}
+
 static void loadEmbedLike(session s, const char* const* candPaths, int candCount, const char* hfName, const char* name, int V, int K, buffer* out) {
     cachedTensor* ct = cacheFind(name, QUANT_FP16);
     if (ct == NULL && g_pumiceOpen) ct = pumiceReadQuant(name, QUANT_FP16, K, V, 1);
@@ -669,35 +1059,47 @@ static void loadEmbedLike(session s, const char* const* candPaths, int candCount
         if (t == NULL && sfUse != NULL) t = safetensors_find(sfUse, hfName);
         if (t == NULL) t = require(sfUse, hfName);
         if (t->ndim < 2 || t->shape[0] != V || t->shape[1] != K) fatal("embedding shape mismatch");
-        uint16_t* eng = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)K * V);
-        if (t->dtype == SA_DTYPE_BF16) {
-            uint16_t* raw = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)V * K);
-            FILE* f = sfUse->files[t->fileIndex];
-            _fseeki64(f, t->offset, SEEK_SET);
-            if (fread(raw, sizeof(uint16_t), (size_t)V * K, f) != (size_t)V * K) fatal("embedding read error");
-            for (int v = 0; v < V; v++) {
-                for (int k = 0; k < K; k++) {
-                    eng[(size_t)k * V + v] = float_to_fp16(bf16_to_float(raw[(size_t)v * K + k]));
-                }
+        if (t->dtype == SA_DTYPE_BF16 && K % 8 == 0) {
+            uint16_t* tw = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)K * V);
+            if (tw == NULL) fatal("out of host memory: embedding");
+            if (!loadEmbedBf16Fast(sfUse->paths[t->fileIndex], t->offset, V, K, tw)) {
+                free(tw);
+                fatal("embedding read error");
             }
-            free(raw);
+            ct = cacheStore(name, QUANT_FP16, K, V, (uint8_t*)tw, K * V * 2, NULL, 0);
+            pumiceExportTensor(ct);
+            if (opened) safetensors_close(&sfCand);
         } else {
-            int64_t n = 0;
-            float* src = safetensors_load_f32(sfUse, t, &n);
-            if (!src || n != (int64_t)V * K) fatal("embedding read error");
-            for (int v = 0; v < V; v++) {
-                for (int k = 0; k < K; k++) {
-                    eng[(size_t)k * V + v] = float_to_fp16(src[(size_t)v * K + k]);
+            uint16_t* eng = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)K * V);
+            if (t->dtype == SA_DTYPE_BF16) {
+                uint16_t* raw = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)V * K);
+                FILE* f = sfUse->files[t->fileIndex];
+                _fseeki64(f, t->offset, SEEK_SET);
+                if (fread(raw, sizeof(uint16_t), (size_t)V * K, f) != (size_t)V * K) fatal("embedding read error");
+                for (int v = 0; v < V; v++) {
+                    for (int k = 0; k < K; k++) {
+                        eng[(size_t)k * V + v] = float_to_fp16(bf16_to_float(raw[(size_t)v * K + k]));
+                    }
                 }
+                free(raw);
+            } else {
+                int64_t n = 0;
+                float* src = safetensors_load_f32(sfUse, t, &n);
+                if (!src || n != (int64_t)V * K) fatal("embedding read error");
+                for (int v = 0; v < V; v++) {
+                    for (int k = 0; k < K; k++) {
+                        eng[(size_t)k * V + v] = float_to_fp16(src[(size_t)v * K + k]);
+                    }
+                }
+                free(src);
             }
-            free(src);
+            uint16_t* tw = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)K * V);
+            transpose_block16((uint8_t*)eng, (uint8_t*)tw, K, V, QUANT_FP16);
+            free(eng);
+            ct = cacheStore(name, QUANT_FP16, K, V, (uint8_t*)tw, K * V * 2, NULL, 0);
+            pumiceExportTensor(ct);
+            if (opened) safetensors_close(&sfCand);
         }
-        uint16_t* tw = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)K * V);
-        transpose_block16((uint8_t*)eng, (uint8_t*)tw, K, V, QUANT_FP16);
-        free(eng);
-        ct = cacheStore(name, QUANT_FP16, K, V, (uint8_t*)tw, K * V * 2, NULL, 0);
-        pumiceExportTensor(ct);
-        if (opened) safetensors_close(&sfCand);
     }
     *out = createBufferNamed(s.dev.device, s.dev.physicalDevice, ct->data, ct->dataBytes, MEMORY_VRAM, name);
     countBuffer(name, -1, *out);
@@ -738,34 +1140,9 @@ static uint16_t* readEmbedBf16(const safetensors* sfUse, const sa_tensor* t, int
     return bf;
 }
 
-static void quantizeBf16ToQ8(const uint16_t* src, int K, int V, int block, uint8_t* qdata, float* scale) {
-    int groups = (K + block - 1) / block;
-    for (int g = 0; g < groups; g++) {
-        int k0 = g * block;
-        int k1 = k0 + block;
-        if (k1 > K) k1 = K;
-        for (int n = 0; n < V; n++) {
-            const uint16_t* row = src + (size_t)n * K + k0;
-            float mx = 0.0f;
-            for (int i = 0; i < k1 - k0; i++) {
-                float v = fabsf(bf16_to_float(row[i]));
-                if (v > mx) mx = v;
-            }
-            float s = mx > 0.0f ? mx / 127.0f : 1.0f;
-            float inv = 1.0f / s;
-            scale[(size_t)g * V + n] = s;
-            for (int i = 0; i < k1 - k0; i++) {
-                int q = (int)lrintf(bf16_to_float(row[i]) * inv);
-                if (q > 127) q = 127;
-                if (q < -127) q = -127;
-                qdata[(size_t)(k0 + i) * V + n] = (uint8_t)(int8_t)q;
-            }
-        }
-    }
-}
-
 static void loadLmHead(session s, const char* const* candPaths, int candCount, const char* hfName, int V, int K, QuantType q, model_weights* w) {
     w->lmHeadQuant = QUANT_FP16;
+    if (q != QUANT_FP16 && !quant_is_block(q)) q = QUANT_Q8_256;
     if (q == QUANT_FP16) {
         loadEmbedLike(s, candPaths, candCount, hfName, "lmHead", V, K, &w->lmHead);
         return;
@@ -780,19 +1157,15 @@ static void loadLmHead(session s, const char* const* candPaths, int candCount, c
         if (t == NULL && sfUse != NULL) t = safetensors_find(sfUse, hfName);
         if (t == NULL) t = require(sfUse, hfName);
         if (t->ndim < 2 || t->shape[0] != V || t->shape[1] != K) fatal("lm_head shape mismatch");
-        int block = quant_block(q);
+        int isQ8 = quant_is_q8(q);
+        int64_t dataBytes = isQ8 ? (int64_t)K * V : (int64_t)K * V / 2;
         int scaleCount = (int)quant_scale_count(q, K, V);
         uint16_t* bf = readEmbedBf16(sfUse, t, V, K);
-        uint8_t* qdata = (uint8_t*)malloc((size_t)K * V);
-        float* qscale = (float*)malloc(sizeof(float) * scaleCount);
-        quantizeBf16ToQ8(bf, K, V, block, qdata, qscale);
+        uint8_t* tw = (uint8_t*)malloc((size_t)dataBytes);
+        uint16_t* scale = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)scaleCount);
+        if (!quantizeBf16ColumnsToBlocks(bf, K, V, q, tw, scale)) fatal("out of host memory: lm_head conversion");
         free(bf);
-        uint8_t* tw = (uint8_t*)malloc((size_t)K * V);
-        transpose_block16(qdata, tw, K, V, q);
-        free(qdata);
-        void* scale = scaleToFp16(qscale, scaleCount);
-        free(qscale);
-        ct = cacheStore("lmHead", q, K, V, tw, K * V, scale, scaleCount);
+        ct = cacheStore("lmHead", q, K, V, tw, (int)dataBytes, scale, scaleCount);
         pumiceExportTensor(ct);
         if (opened) safetensors_close(&sfCand);
     }
@@ -961,6 +1334,132 @@ static void readBf16Row(const safetensors* sf, const sa_tensor* t, int64_t row, 
     free(raw);
 }
 
+typedef struct {
+    const safetensors* sf;
+    const sa_tensor* t1;
+    const sa_tensor* t2;
+    const int* hfSrcRows;
+    int rows;
+    int cols;
+    int block;
+    int64_t dataBytes;
+    int scaleCount;
+    uint8_t* poolData;
+    uint16_t* poolScale;
+    int startE;
+    int endE;
+    int failed;
+} expert_q4_task;
+
+static void expertQ4Range(expert_q4_task* t) {
+    int isGu = t->t2 != NULL;
+    int halfCols = isGu ? t->cols / 2 : t->cols;
+    int64_t elemCount = (int64_t)halfCols * t->rows;
+    int64_t byteCount = elemCount * 2;
+    FILE* f1 = fopen(t->sf->paths[t->t1->fileIndex], "rb");
+    FILE* f2 = isGu ? fopen(t->sf->paths[t->t2->fileIndex], "rb") : NULL;
+    uint16_t* raw = (uint16_t*)malloc((size_t)byteCount);
+    float* vals = (float*)malloc(sizeof(float) * (size_t)t->rows);
+    if (f1 == NULL || (isGu && f2 == NULL) || raw == NULL || vals == NULL) {
+        free(vals);
+        free(raw);
+        if (f2 != NULL) fclose(f2);
+        if (f1 != NULL) fclose(f1);
+        t->failed = 1;
+        return;
+    }
+    for (int e = t->startE; e < t->endE; e++) {
+        uint8_t* dst = t->poolData + (size_t)e * (size_t)t->dataBytes;
+        uint16_t* dstScale = t->poolScale + (size_t)e * (size_t)t->scaleCount;
+        int64_t row = t->hfSrcRows[e];
+        if (isGu) {
+            int64_t pos = t->t1->offset + row * byteCount;
+            if (_fseeki64(f1, pos, SEEK_SET) != 0 || fread(raw, sizeof(uint16_t), (size_t)elemCount, f1) != (size_t)elemCount) {
+                t->failed = 1;
+                break;
+            }
+            for (int c = 0; c < halfCols; c++) {
+                quantizeBf16ColumnToBlocks(raw + (size_t)c * (size_t)t->rows, vals, t->rows, t->cols, c, t->block, 0, dst, dstScale);
+            }
+            pos = t->t2->offset + row * byteCount;
+            if (_fseeki64(f2, pos, SEEK_SET) != 0 || fread(raw, sizeof(uint16_t), (size_t)elemCount, f2) != (size_t)elemCount) {
+                t->failed = 1;
+                break;
+            }
+            for (int c = 0; c < halfCols; c++) {
+                quantizeBf16ColumnToBlocks(raw + (size_t)c * (size_t)t->rows, vals, t->rows, t->cols, halfCols + c, t->block, 0, dst, dstScale);
+            }
+        } else {
+            int64_t pos = t->t1->offset + row * byteCount;
+            if (_fseeki64(f1, pos, SEEK_SET) != 0 || fread(raw, sizeof(uint16_t), (size_t)elemCount, f1) != (size_t)elemCount) {
+                t->failed = 1;
+                break;
+            }
+            for (int c = 0; c < t->cols; c++) {
+                quantizeBf16ColumnToBlocks(raw + (size_t)c * (size_t)t->rows, vals, t->rows, t->cols, c, t->block, 0, dst, dstScale);
+            }
+        }
+    }
+    free(vals);
+    free(raw);
+    if (f2 != NULL) fclose(f2);
+    fclose(f1);
+}
+
+static DWORD WINAPI expertQ4Thread(LPVOID p) {
+    expertQ4Range((expert_q4_task*)p);
+    return 0;
+}
+
+static int expertQ4Parallel(const safetensors* sf, const sa_tensor* t1, const sa_tensor* t2, const int* hfSrcRows,
+                            int rows, int cols, int block, int64_t dataBytes, int scaleCount,
+                            uint8_t* poolData, uint16_t* poolScale, int count) {
+    expert_q4_task base;
+    base.sf = sf;
+    base.t1 = t1;
+    base.t2 = t2;
+    base.hfSrcRows = hfSrcRows;
+    base.rows = rows;
+    base.cols = cols;
+    base.block = block;
+    base.dataBytes = dataBytes;
+    base.scaleCount = scaleCount;
+    base.poolData = poolData;
+    base.poolScale = poolScale;
+    base.startE = 0;
+    base.endE = count;
+    base.failed = 0;
+    int threads = conversionThreads();
+    if (threads > count) threads = count;
+    if (threads <= 1) {
+        expertQ4Range(&base);
+        return !base.failed;
+    }
+    HANDLE handles[12];
+    expert_q4_task tasks[12];
+    int used = 0;
+    for (int i = 0; i < threads; i++) {
+        int begin = i * count / threads;
+        int end = (i + 1) * count / threads;
+        if (begin == end) continue;
+        tasks[used] = base;
+        tasks[used].startE = begin;
+        tasks[used].endE = end;
+        handles[used] = CreateThread(NULL, 0, expertQ4Thread, &tasks[used], 0, NULL);
+        if (handles[used] == NULL) expertQ4Range(&tasks[used]);
+        used++;
+    }
+    int ok = 1;
+    for (int i = 0; i < used; i++) {
+        if (handles[i] != NULL) {
+            WaitForSingleObject(handles[i], INFINITE);
+            CloseHandle(handles[i]);
+        }
+        if (tasks[i].failed) ok = 0;
+    }
+    return ok;
+}
+
 static void expertPoolBuildLayer(const safetensors* sf, const char* hfName, const char* hfUpName, int rows, int cols, int experts, QuantType q,
                                  const int* hfSrcRows, int hfSrcCount, const char* sharedName, const char* sharedUpName,
                                  const char* cacheName, expert_pool_build* out) {
@@ -969,7 +1468,41 @@ static void expertPoolBuildLayer(const safetensors* sf, const char* hfName, cons
     uint8_t* poolData = (uint8_t*)malloc((size_t)(dataBytes * experts));
     uint16_t* poolScale = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)scaleCount * experts);
 
-    for (int e = 0; e < experts; e++) {
+    int fast = 0;
+    const sa_tensor* ft1 = NULL;
+    const sa_tensor* ft2 = NULL;
+    if (quant_is_q4(q) && rows % 32 == 0 && hfSrcCount > 0) {
+        if (hfUpName != NULL) {
+            const sa_tensor* tg = safetensors_find(sf, hfName);
+            const sa_tensor* tu = safetensors_find(sf, hfUpName);
+            int halfCols = cols / 2;
+            if (tg != NULL && tu != NULL && tg->dtype == SA_DTYPE_BF16 && tu->dtype == SA_DTYPE_BF16 &&
+                tg->ndim == 3 && tu->ndim == 3 &&
+                tg->shape[0] == hfSrcCount && tu->shape[0] == hfSrcCount &&
+                tg->shape[1] == halfCols && tu->shape[1] == halfCols &&
+                tg->shape[2] == rows && tu->shape[2] == rows) {
+                fast = 1;
+                ft1 = tg;
+                ft2 = tu;
+            }
+        } else {
+            const sa_tensor* t = safetensors_find(sf, hfName);
+            if (t != NULL && t->dtype == SA_DTYPE_BF16 && t->ndim == 3 &&
+                t->shape[0] == hfSrcCount && t->shape[1] == cols && t->shape[2] == rows) {
+                fast = 1;
+                ft1 = t;
+            }
+        }
+    }
+    if (fast) {
+        if (!expertQ4Parallel(sf, ft1, ft2, hfSrcRows, rows, cols, quant_block(q), dataBytes, scaleCount,
+                              poolData, poolScale, hfSrcCount)) {
+            fatal("expert read error");
+        }
+    }
+
+    int startE = fast ? hfSrcCount : 0;
+    for (int e = startE; e < experts; e++) {
         float* eng = NULL;
         if (e < hfSrcCount) {
             if (hfUpName != NULL) {
@@ -1137,100 +1670,266 @@ static void exportTokenizer(pumice_writer* w, const model_config* spec, const ch
 }
 
 typedef struct {
-    FILE* f;
-} engram_copy_ctx;
+    FILE* src;
+    int64_t srcOffset;
+    int64_t rows;
+    int dim;
+    int block;
+    int blocksPerRow;
+    int rowBytes;
+    int isQ8;
+    int64_t totalBytes;
+    int64_t reportedPct;
+    uint16_t* scales;
+    uint16_t* raw;
+    int64_t rawRows;
+    const char* error;
+} engram_export;
 
-static void engramCopyFill(void* vctx, uint8_t* dst, int64_t offset, int64_t len) {
-    engram_copy_ctx* c = (engram_copy_ctx*)vctx;
-    _fseeki64(c->f, offset, SEEK_SET);
-    if (fread(dst, 1, (size_t)len, c->f) != (size_t)len) {
-        memset(dst, 0, (size_t)len);
+typedef struct {
+    engram_export* e;
+    const uint16_t* raw;
+    uint8_t* dst;
+    int64_t firstRow;
+    int64_t rowCount;
+    int failed;
+} engram_quant_task;
+
+static void engramQuantizeRow(const float* vals, const engram_export* e, uint8_t* out, uint16_t* scaleOut) {
+    memset(out, 0, (size_t)e->rowBytes);
+    float div = e->isQ8 ? 127.0f : 7.0f;
+    for (int b = 0; b < e->blocksPerRow; b++) {
+        int k0 = b * e->block;
+        int k1 = k0 + e->block;
+        if (k1 > e->dim) k1 = e->dim;
+        float mx = 0.0f;
+        for (int k = k0; k < k1; k++) {
+            float av = fabsf(vals[k]);
+            if (av > mx) mx = av;
+        }
+        float sc = mx > 0.0f ? mx / div : 1.0f;
+        scaleOut[b] = float_to_fp16(sc);
+        float inv = 1.0f / sc;
+        for (int k = k0; k < k1; k++) {
+            int v = (int)lrintf(vals[k] * inv);
+            if (e->isQ8) {
+                if (v > 127) v = 127;
+                if (v < -127) v = -127;
+                out[k] = (uint8_t)(int8_t)v;
+            } else {
+                if (v > 7) v = 7;
+                if (v < -7) v = -7;
+                int bi = k / 2;
+                if (k & 1) out[bi] |= (uint8_t)((uint8_t)v & 0x0F);
+                else out[bi] |= (uint8_t)(((uint8_t)v & 0x0F) << 4);
+            }
+        }
     }
 }
 
-void exportEngramTable(pumice_writer* w, gguf* g, const model_dims* d, QuantType q) {
+static void engramQuantRange(engram_quant_task* task) {
+    const engram_export* e = task->e;
+    float* vals = (float*)malloc(sizeof(float) * (size_t)e->dim);
+    if (vals == NULL) {
+        task->failed = 1;
+        return;
+    }
+    for (int64_t i = 0; i < task->rowCount; i++) {
+        const uint16_t* raw = task->raw + (size_t)i * (size_t)e->dim;
+        for (int k = 0; k < e->dim; k++) vals[k] = bf16_to_float(raw[k]);
+        int64_t r = task->firstRow + i;
+        engramQuantizeRow(vals, e, task->dst + (size_t)i * (size_t)e->rowBytes,
+                          e->scales + (size_t)r * (size_t)e->blocksPerRow);
+    }
+    free(vals);
+}
+
+static DWORD WINAPI engramQuantThread(LPVOID p) {
+    engramQuantRange((engram_quant_task*)p);
+    return 0;
+}
+
+static int engramQuantizeRange(engram_export* e, const uint16_t* raw, uint8_t* dst, int64_t firstRow, int64_t count) {
+    enum { MAX_THREADS = 8 };
+    if (count <= 0) return 1;
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    int threads = (int)si.dwNumberOfProcessors;
+    if (threads < 1) threads = 1;
+    if (threads > MAX_THREADS) threads = MAX_THREADS;
+    if (count < 64) threads = 1;
+
+    if (threads == 1) {
+        engram_quant_task task = {e, raw, dst, firstRow, count, 0};
+        engramQuantRange(&task);
+        return !task.failed;
+    }
+
+    engram_quant_task tasks[MAX_THREADS];
+    HANDLE handles[MAX_THREADS];
+    int64_t per = (count + threads - 1) / threads;
+    int used = 0;
+    for (int i = 0; i < threads; i++) {
+        int64_t first = (int64_t)i * per;
+        if (first >= count) break;
+        int64_t n = count - first;
+        if (n > per) n = per;
+        tasks[used].e = e;
+        tasks[used].raw = raw + (size_t)first * (size_t)e->dim;
+        tasks[used].dst = dst + (size_t)first * (size_t)e->rowBytes;
+        tasks[used].firstRow = firstRow + first;
+        tasks[used].rowCount = n;
+        tasks[used].failed = 0;
+        handles[used] = CreateThread(NULL, 0, engramQuantThread, &tasks[used], 0, NULL);
+        if (handles[used] == NULL) engramQuantRange(&tasks[used]);
+        used++;
+    }
+    int ok = 1;
+    for (int i = 0; i < used; i++) {
+        if (handles[i] != NULL) {
+            WaitForSingleObject(handles[i], INFINITE);
+            CloseHandle(handles[i]);
+        }
+        if (tasks[i].failed) ok = 0;
+    }
+    return ok;
+}
+
+static int engramEnsureRaw(engram_export* e, int64_t rows) {
+    if (rows <= e->rawRows) return 1;
+    uint16_t* grown = (uint16_t*)realloc(e->raw, (size_t)rows * (size_t)e->dim * sizeof(uint16_t));
+    if (grown == NULL) {
+        e->error = "out of host memory: engram buffer";
+        return 0;
+    }
+    e->raw = grown;
+    e->rawRows = rows;
+    return 1;
+}
+
+static int engramReadRaw(engram_export* e, int64_t firstRow, int64_t rows) {
+    if (!engramEnsureRaw(e, rows)) return 0;
+    int64_t pos = e->srcOffset + firstRow * (int64_t)e->dim * 2;
+    size_t count = (size_t)rows * (size_t)e->dim;
+    if (_fseeki64(e->src, pos, SEEK_SET) != 0 || fread(e->raw, sizeof(uint16_t), count, e->src) != count) {
+        e->error = "engram read error";
+        return 0;
+    }
+    return 1;
+}
+
+static void engramReport(engram_export* e, int64_t done) {
+    if (e->totalBytes <= 0) return;
+    int pct = (int)((done * 100) / e->totalBytes);
+    if (done < e->totalBytes && pct < e->reportedPct + 2) return;
+    e->reportedPct = pct;
+    const double gb = 1024.0 * 1024.0 * 1024.0;
+    fprintf(stderr, "\rengram export: %3d%% (%.2f / %.2f GB)", pct, (double)done / gb, (double)e->totalBytes / gb);
+    if (done >= e->totalBytes) fprintf(stderr, "\n");
+}
+
+static int engramFill(void* vctx, uint8_t* dst, int64_t offset, int64_t len) {
+    engram_export* e = (engram_export*)vctx;
+    const int64_t rowBytes = e->rowBytes;
+    const int64_t end = offset + len;
+    const int64_t firstRow = offset / rowBytes;
+    const int64_t lastRowRaw = (end + rowBytes - 1) / rowBytes;
+    const int64_t lastRow = lastRowRaw > e->rows ? e->rows : lastRowRaw;
+    const int64_t nr = lastRow - firstRow;
+    if (nr <= 0) return 1;
+    if (!engramReadRaw(e, firstRow, nr)) return 0;
+
+    if (offset % rowBytes == 0 && len % rowBytes == 0 && end <= e->totalBytes) {
+        if (!engramQuantizeRange(e, e->raw, dst, firstRow, nr)) {
+            e->error = e->error != NULL ? e->error : "out of host memory: engram buffer";
+            return 0;
+        }
+    } else {
+        float* vals = (float*)malloc(sizeof(float) * (size_t)e->dim);
+        uint8_t* packed = (uint8_t*)malloc((size_t)rowBytes);
+        if (vals == NULL || packed == NULL) {
+            free(vals);
+            free(packed);
+            e->error = "out of host memory: engram buffer";
+            return 0;
+        }
+        for (int64_t i = 0; i < nr; i++) {
+            int64_t r = firstRow + i;
+            const uint16_t* raw = e->raw + (size_t)i * (size_t)e->dim;
+            for (int k = 0; k < e->dim; k++) vals[k] = bf16_to_float(raw[k]);
+            engramQuantizeRow(vals, e, packed, e->scales + (size_t)r * (size_t)e->blocksPerRow);
+            int64_t rowStart = r * rowBytes;
+            int64_t copyStart = offset > rowStart ? offset : rowStart;
+            int64_t copyEnd = end < rowStart + rowBytes ? end : rowStart + rowBytes;
+            if (copyEnd > copyStart) {
+                memcpy(dst + (copyStart - offset), packed + (copyStart - rowStart), (size_t)(copyEnd - copyStart));
+            }
+        }
+        free(vals);
+        free(packed);
+    }
+    engramReport(e, end);
+    return 1;
+}
+
+static int exportEngramTable(pumice_writer* w, gguf* g, const model_dims* d, QuantType q) {
     const gguf_tensor* t = gguf_find(g, "per_layer_token_embd.weight");
-    if (t == NULL || t->nDims != 2) fatal("qwen4 missing engram table");
+    if (t == NULL || t->nDims != 2) {
+        bufferAllocFail("qwen4 missing engram table");
+        return 0;
+    }
     int dim = (int)t->dims[0];
     int64_t rows = t->dims[1];
-    if (dim != d->pleHeadDim || rows != d->ngramRows) fatal("qwen4 engram shape mismatch");
+    if (dim != d->pleHeadDim || rows != d->ngramRows) {
+        bufferAllocFail("qwen4 engram shape mismatch");
+        return 0;
+    }
+    if (!quant_is_q8(q) && !quant_is_q4(q)) q = QUANT_Q8_256;
     int block = quant_block(q);
-    if (block < 1) block = 256;
     int blocksPerRow = (dim + block - 1) / block;
-    int rowBytes = quant_is_q8(q) ? dim : dim / 2;
+    int isQ8 = quant_is_q8(q);
+    int rowBytes = isQ8 ? dim : dim / 2;
     int64_t idx = t - g->tensors;
     int shard = g->shardOf[idx];
     FILE* src = fopen(g->shards[shard], "rb");
-    if (src == NULL) fatal("cannot open engram shard");
-    int64_t srcOffset = g->shardDataStart[shard] + t->offset;
-
-    FILE* tmp = tmpfile();
-    if (tmp == NULL) fatal("cannot create engram temp file");
-    uint16_t* scales = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)rows * blocksPerRow);
-    if (scales == NULL) fatal("out of host memory: engram scales");
-
-    const int chunkRows = 4096;
-    float* buf = (float*)malloc(sizeof(float) * (size_t)chunkRows * dim);
-    uint8_t* outRow = (uint8_t*)malloc((size_t)rowBytes);
-    if (buf == NULL || outRow == NULL) fatal("out of host memory: engram buffer");
-    int64_t done = 0;
-    while (done < rows) {
-        int cr = (rows - done) < chunkRows ? (int)(rows - done) : chunkRows;
-        _fseeki64(src, srcOffset + done * dim * 2, SEEK_SET);
-        uint16_t* raw = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)cr * dim);
-        if (raw == NULL || fread(raw, 2, (size_t)cr * dim, src) != (size_t)cr * dim) fatal("engram read error");
-        for (int r = 0; r < cr; r++) {
-            for (int dd = 0; dd < dim; dd++) buf[(size_t)r * dim + dd] = bf16_to_float(raw[(size_t)r * dim + dd]);
-        }
-        free(raw);
-        for (int r = 0; r < cr; r++) {
-            int64_t gr = done + r;
-            memset(outRow, 0, (size_t)rowBytes);
-            for (int b = 0; b < blocksPerRow; b++) {
-                int k0 = b * block;
-                int k1 = k0 + block;
-                if (k1 > dim) k1 = dim;
-                float mx = 0.0f;
-                for (int k = k0; k < k1; k++) {
-                    float av = fabsf(buf[(size_t)r * dim + k]);
-                    if (av > mx) mx = av;
-                }
-                float sc = mx > 0.0f ? mx / (quant_is_q8(q) ? 127.0f : 7.0f) : 1.0f;
-                scales[(size_t)gr * blocksPerRow + b] = float_to_fp16(sc);
-                float inv = 1.0f / sc;
-                for (int k = k0; k < k1; k++) {
-                    int v = (int)lrintf(buf[(size_t)r * dim + k] * inv);
-                    if (quant_is_q8(q)) {
-                        if (v > 127) v = 127;
-                        if (v < -127) v = -127;
-                        outRow[k] = (uint8_t)(int8_t)v;
-                    } else {
-                        if (v > 7) v = 7;
-                        if (v < -7) v = -7;
-                        int bi = k / 2;
-                        if (k & 1) outRow[bi] |= (uint8_t)((uint8_t)v & 0x0F);
-                        else outRow[bi] |= (uint8_t)(((uint8_t)v & 0x0F) << 4);
-                    }
-                }
-            }
-            fwrite(outRow, 1, (size_t)rowBytes, tmp);
-        }
-        done += cr;
+    if (src == NULL) {
+        bufferAllocFail("cannot open engram shard");
+        return 0;
     }
-    free(buf);
-    free(outRow);
-    fclose(src);
+    uint16_t* scales = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)rows * (size_t)blocksPerRow);
+    if (scales == NULL) {
+        fclose(src);
+        bufferAllocFail("out of host memory: engram scales");
+        return 0;
+    }
+
+    engram_export e;
+    memset(&e, 0, sizeof(e));
+    e.src = src;
+    e.srcOffset = g->shardDataStart[shard] + t->offset;
+    e.rows = rows;
+    e.dim = dim;
+    e.block = block;
+    e.blocksPerRow = blocksPerRow;
+    e.rowBytes = rowBytes;
+    e.isQ8 = isQ8;
+    e.totalBytes = rows * (int64_t)rowBytes;
+    e.reportedPct = -1;
+    e.scales = scales;
 
     int64_t dataDims[2] = {rows, dim};
-    int dataType = quant_is_q8(q) ? PUMICE_T_INT8 : PUMICE_T_INT4;
-    engram_copy_ctx ctx = {tmp};
-    pumice_writer_tensor_stream(w, "engram", dataType, dataDims, 2, rows * rowBytes, engramCopyFill, &ctx);
-
-    int64_t scaleCount = rows * blocksPerRow;
-    int64_t scaleDims[1] = {scaleCount};
-    pumice_writer_tensor(w, "engram.scale", PUMICE_T_FP16, scales, scaleCount * 2, scaleDims, 1);
-    fclose(tmp);
+    int dataType = isQ8 ? PUMICE_T_INT8 : PUMICE_T_INT4;
+    int ok = pumice_writer_tensor_stream(w, "engram", dataType, dataDims, 2, e.totalBytes, engramFill, &e);
+    if (ok) {
+        int64_t scaleCount = rows * blocksPerRow;
+        int64_t scaleDims[1] = {scaleCount};
+        ok = pumice_writer_tensor(w, "engram.scale", PUMICE_T_FP16, scales, scaleCount * 2, scaleDims, 1);
+    }
+    if (!ok) bufferAllocFail(e.error != NULL ? e.error : "cannot write pumice export");
+    free(e.raw);
     free(scales);
+    fclose(src);
+    return ok;
 }
 
 static int engramDecodeRow(engram_table* t, FILE* f, int64_t r, float* out) {
@@ -1375,7 +2074,8 @@ model_weights createWeights(session s, const model_config* spec, const char* wei
         if (g_pumiceWriter != NULL) {
             pumice_write_config(g_pumiceWriter, spec);
         } else {
-            fprintf(stderr, "weights: cannot export %s\n", pumicePath);
+            bufferAllocFail("cannot create pumice export file");
+            return w;
         }
     }
 
@@ -1861,6 +2561,10 @@ model_weights createWeights(session s, const model_config* spec, const char* wei
     if (bufferAllocFailed()) {
         shardSourceClose();
         cacheClear();
+        if (g_pumiceWriter != NULL) {
+            pumice_writer_abort(g_pumiceWriter);
+            g_pumiceWriter = NULL;
+        }
         if (g_q4open) { gguf_close(&g_q4); g_q4open = 0; }
         return w;
     }
@@ -1882,13 +2586,18 @@ model_weights createWeights(session s, const model_config* spec, const char* wei
     shardSourceClose();
     cacheClear();
 
+    int exportOk = 1;
     if (g_pumiceWriter != NULL) {
         if (d->arch == ARCH_QWEN4 && d->hasEngram && g_q4open) {
-            extern void exportEngramTable(pumice_writer* w, gguf* g, const model_dims* d, QuantType q);
-            exportEngramTable(g_pumiceWriter, &g_q4, d, spec->engramQ);
+            exportOk = exportEngramTable(g_pumiceWriter, &g_q4, d, spec->engramQ);
         }
-        exportTokenizer(g_pumiceWriter, spec, modelDir, weightDir);
-        pumice_writer_finish(g_pumiceWriter);
+        if (exportOk) exportTokenizer(g_pumiceWriter, spec, modelDir, weightDir);
+        if (exportOk) {
+            exportOk = pumice_writer_finish(g_pumiceWriter);
+            if (!exportOk) bufferAllocFail("cannot write pumice export");
+        } else {
+            pumice_writer_abort(g_pumiceWriter);
+        }
         g_pumiceWriter = NULL;
     }
     if (g_pumiceOpen) {

@@ -1,0 +1,103 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#define TS 256
+layout(constant_id = 0) const int d_model = 4096;
+
+layout(local_size_x = TS, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Dimensions {
+    uint M;
+    uint N;
+    uint K;
+    uint block;
+} dims;
+
+layout(set = 0, binding = 0) readonly restrict buffer MatrixA { vec4 A[]; };
+layout(set = 0, binding = 1) readonly restrict buffer MatrixB { uvec4 B[]; };
+layout(set = 0, binding = 2) writeonly restrict buffer LogitsBuffer { float logits[]; };
+layout(set = 0, binding = 3) readonly restrict buffer MatrixD { float16_t scale[]; };
+
+shared vec4 cache[d_model / 4];
+
+vec4 unpackInt4x4(uint p) {
+    return vec4(ivec4(bitfieldExtract(int(p), 0, 4), bitfieldExtract(int(p), 4, 4),
+                      bitfieldExtract(int(p), 8, 4), bitfieldExtract(int(p), 12, 4)));
+}
+
+vec4 unpackInt4x4High(uint p) {
+    return vec4(ivec4(bitfieldExtract(int(p), 16, 4), bitfieldExtract(int(p), 20, 4),
+                      bitfieldExtract(int(p), 24, 4), bitfieldExtract(int(p), 28, 4)));
+}
+
+float dot32(uvec4 raw, uint k4) {
+    float d = dot(cache[k4], unpackInt4x4(raw.x));
+    d += dot(cache[k4 + 1u], unpackInt4x4High(raw.x));
+    d += dot(cache[k4 + 2u], unpackInt4x4(raw.y));
+    d += dot(cache[k4 + 3u], unpackInt4x4High(raw.y));
+    d += dot(cache[k4 + 4u], unpackInt4x4(raw.z));
+    d += dot(cache[k4 + 5u], unpackInt4x4High(raw.z));
+    d += dot(cache[k4 + 6u], unpackInt4x4(raw.w));
+    d += dot(cache[k4 + 7u], unpackInt4x4High(raw.w));
+    return d;
+}
+
+float matVec(uint globalCol) {
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    if (dims.block == 32u) {
+        uint blocks = dims.K / 32u;
+        uint wIndex0 = globalCol;
+        uint wIndex1 = globalCol + dims.N;
+        uint stride = dims.N * 2u;
+        uint k4 = 0u;
+        uint i = 0u;
+        for (; i + 1u < blocks; i += 2u) {
+            uvec4 raw0 = B[wIndex0];
+            uvec4 raw1 = B[wIndex1];
+            float s0 = float(scale[wIndex0]);
+            float s1 = float(scale[wIndex1]);
+            acc0 += s0 * dot32(raw0, k4);
+            acc1 += s1 * dot32(raw1, k4 + 8u);
+            wIndex0 += stride;
+            wIndex1 += stride;
+            k4 += 16u;
+        }
+        if (i < blocks) {
+            uvec4 raw = B[wIndex0];
+            float s = float(scale[wIndex0]);
+            acc0 += s * dot32(raw, k4);
+        }
+        return acc0 + acc1;
+    }
+    uint per = dims.block / 32u;
+    uint rows32 = (dims.K + 31u) / 32u;
+    uint groups = (dims.K + dims.block - 1u) / dims.block;
+    uint wIndex = globalCol;
+    uint row = 0u;
+    for (uint g = 0u; g < groups; g++) {
+        float sc = float(scale[g * dims.N + globalCol]);
+        uint end = row + per;
+        if (end > rows32) end = rows32;
+        float sub = 0.0;
+        for (; row < end; row++) {
+            uvec4 raw = B[wIndex];
+            sub += dot32(raw, row * 8u);
+            wIndex += dims.N;
+        }
+        acc0 += sc * sub;
+    }
+    return acc0;
+}
+
+void main() {
+    uint col = gl_LocalInvocationID.x;
+    uint globalCol = gl_WorkGroupID.x * TS + col;
+    for (uint idx = col; idx < dims.K / 4u; idx += TS) {
+        cache[idx] = A[idx];
+    }
+    barrier();
+    if (globalCol < dims.N) {
+        logits[globalCol] = matVec(globalCol);
+    }
+}

@@ -26,6 +26,7 @@ struct pumice_writer {
     int64_t hdrCap;
     uint64_t kvCount;
     uint64_t tensorCount;
+    int failed;
 };
 
 static int pumice_rd(FILE* f, void* buf, size_t n) {
@@ -360,16 +361,27 @@ int pumice_resolve(const model_config* spec, const char* weightDir, char* out, s
     return pumice_file_matches(out, spec);
 }
 
-static void hdr_ensure(pumice_writer* w, int64_t extra) {
-    if (w->hdrLen + extra <= w->hdrCap) return;
+static void writer_fail(pumice_writer* w) {
+    if (w != NULL) w->failed = 1;
+}
+
+static int hdr_ensure(pumice_writer* w, int64_t extra) {
+    if (w->failed) return 0;
+    if (w->hdrLen + extra <= w->hdrCap) return 1;
     int64_t cap = w->hdrCap == 0 ? 4096 : w->hdrCap;
     while (cap < w->hdrLen + extra) cap *= 2;
-    w->hdr = (uint8_t*)realloc(w->hdr, (size_t)cap);
+    uint8_t* p = (uint8_t*)realloc(w->hdr, (size_t)cap);
+    if (p == NULL) {
+        writer_fail(w);
+        return 0;
+    }
+    w->hdr = p;
     w->hdrCap = cap;
+    return 1;
 }
 
 static void hdr_bytes(pumice_writer* w, const void* p, int64_t n) {
-    hdr_ensure(w, n);
+    if (!hdr_ensure(w, n)) return;
     memcpy(w->hdr + w->hdrLen, p, (size_t)n);
     w->hdrLen += n;
 }
@@ -445,21 +457,26 @@ pumice_writer* pumice_writer_open(const char* path) {
     return w;
 }
 
-void pumice_writer_tensor(pumice_writer* w, const char* name, int type, const void* data, int64_t bytes, const int64_t* dims, int ndim) {
-    w->running = (w->running + 31) & ~(int64_t)31;
-    int64_t offset = w->running - w->dataOffset;
-    hdr_str(w, name);
-    hdr_u32(w, (uint32_t)ndim);
-    for (int i = 0; i < ndim; i++) hdr_u64(w, (uint64_t)dims[i]);
-    hdr_u32(w, (uint32_t)type);
-    hdr_u64(w, (uint64_t)offset);
-    w->tensorCount++;
-    _fseeki64(w->f, w->running, SEEK_SET);
-    if (bytes > 0 && data != NULL) fwrite(data, 1, (size_t)bytes, w->f);
-    w->running += bytes;
+static int writer_seek(pumice_writer* w, int64_t pos) {
+    if (w->failed) return 0;
+    if (_fseeki64(w->f, pos, SEEK_SET) != 0) {
+        writer_fail(w);
+        return 0;
+    }
+    return 1;
 }
 
-void pumice_writer_tensor_stream(pumice_writer* w, const char* name, int type, const int64_t* dims, int ndim, int64_t bytes, pumice_stream_fill fill, void* ctx) {
+static int writer_write(pumice_writer* w, const void* data, size_t bytes) {
+    if (w->failed) return 0;
+    if (bytes > 0 && fwrite(data, 1, bytes, w->f) != bytes) {
+        writer_fail(w);
+        return 0;
+    }
+    return 1;
+}
+
+static int writer_tensor_header(pumice_writer* w, const char* name, int type, const int64_t* dims, int ndim, int64_t* outOffset) {
+    if (w == NULL || w->failed) return 0;
     w->running = (w->running + 31) & ~(int64_t)31;
     int64_t offset = w->running - w->dataOffset;
     hdr_str(w, name);
@@ -467,25 +484,66 @@ void pumice_writer_tensor_stream(pumice_writer* w, const char* name, int type, c
     for (int i = 0; i < ndim; i++) hdr_u64(w, (uint64_t)dims[i]);
     hdr_u32(w, (uint32_t)type);
     hdr_u64(w, (uint64_t)offset);
+    if (w->failed) return 0;
     w->tensorCount++;
-    _fseeki64(w->f, w->running, SEEK_SET);
-    uint8_t buf[1 << 20];
-    int64_t done = 0;
-    while (done < bytes) {
-        int64_t c = bytes - done;
-        if (c > (int64_t)sizeof(buf)) c = (int64_t)sizeof(buf);
-        fill(ctx, buf, done, c);
-        fwrite(buf, 1, (size_t)c, w->f);
-        done += c;
+    *outOffset = offset;
+    return 1;
+}
+
+int pumice_writer_tensor(pumice_writer* w, const char* name, int type, const void* data, int64_t bytes, const int64_t* dims, int ndim) {
+    int64_t offset = 0;
+    if (!writer_tensor_header(w, name, type, dims, ndim, &offset)) return 0;
+    if (!writer_seek(w, w->running)) return 0;
+    if (bytes > 0) {
+        if (data == NULL) {
+            writer_fail(w);
+            return 0;
+        }
+        if (!writer_write(w, data, (size_t)bytes)) return 0;
     }
     w->running += bytes;
+    return 1;
+}
+
+int pumice_writer_tensor_stream(pumice_writer* w, const char* name, int type, const int64_t* dims, int ndim, int64_t bytes, pumice_stream_fill fill, void* ctx) {
+    int64_t offset = 0;
+    if (!writer_tensor_header(w, name, type, dims, ndim, &offset)) return 0;
+    if (!writer_seek(w, w->running)) return 0;
+    const int64_t chunk = (int64_t)16 * 1024 * 1024;
+    uint8_t* buf = (uint8_t*)malloc((size_t)chunk);
+    if (buf == NULL) {
+        writer_fail(w);
+        return 0;
+    }
+    int64_t done = 0;
+    int ok = 1;
+    while (done < bytes) {
+        int64_t c = bytes - done;
+        if (c > chunk) c = chunk;
+        if (!fill(ctx, buf, done, c) || !writer_write(w, buf, (size_t)c)) {
+            ok = 0;
+            break;
+        }
+        done += c;
+    }
+    free(buf);
+    if (!ok) {
+        writer_fail(w);
+        return 0;
+    }
+    w->running += bytes;
+    return 1;
 }
 
 void pumice_writer_str_array(pumice_writer* w, const char* name, const char* const* arr, int64_t count) {
+    if (w == NULL || w->failed) return;
     int64_t total = 4;
     for (int64_t i = 0; i < count; i++) total += 4 + (int64_t)strlen(arr[i]);
     uint8_t* buf = (uint8_t*)malloc((size_t)total);
-    if (buf == NULL) return;
+    if (buf == NULL) {
+        writer_fail(w);
+        return;
+    }
     uint8_t* p = buf;
     uint32_t n32 = (uint32_t)count;
     memcpy(p, &n32, 4);
@@ -507,27 +565,31 @@ void pumice_writer_i32(pumice_writer* w, const char* name, const int32_t* data, 
     pumice_writer_tensor(w, name, PUMICE_T_I32, data, count * 4, dims, 1);
 }
 
-void pumice_writer_finish(pumice_writer* w) {
-    if (w == NULL) return;
+int pumice_writer_finish(pumice_writer* w) {
+    if (w == NULL) return 0;
+    int ok = !w->failed;
     int64_t total = 24 + w->hdrLen;
     if (total > PUMICE_HEADER_RESERVE) {
         fprintf(stderr, "pumice: header too large (%lld bytes)\n", (long long)total);
-        pumice_writer_abort(w);
-        return;
+        ok = 0;
     }
-    _fseeki64(w->f, 0, SEEK_SET);
+    if (ok && _fseeki64(w->f, 0, SEEK_SET) != 0) ok = 0;
     uint8_t prefix[24];
     memcpy(prefix, PUMICE_MAGIC, 4);
     uint32_t version = PUMICE_VERSION;
     memcpy(prefix + 4, &version, 4);
     memcpy(prefix + 8, &w->tensorCount, 8);
     memcpy(prefix + 16, &w->kvCount, 8);
-    fwrite(prefix, 1, 24, w->f);
-    fwrite(w->hdr, 1, (size_t)w->hdrLen, w->f);
-    fclose(w->f);
-    MoveFileExA(w->tmp, w->path, MOVEFILE_REPLACE_EXISTING);
+    if (ok && fwrite(prefix, 1, 24, w->f) != 24) ok = 0;
+    if (ok && w->hdrLen > 0 && fwrite(w->hdr, 1, (size_t)w->hdrLen, w->f) != (size_t)w->hdrLen) ok = 0;
+    if (fflush(w->f) != 0) ok = 0;
+    if (fclose(w->f) != 0) ok = 0;
+    w->f = NULL;
+    if (ok && !MoveFileExA(w->tmp, w->path, MOVEFILE_REPLACE_EXISTING)) ok = 0;
+    if (!ok) DeleteFileA(w->tmp);
     free(w->hdr);
     free(w);
+    return ok;
 }
 
 void pumice_writer_abort(pumice_writer* w) {

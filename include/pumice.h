@@ -72,12 +72,12 @@ void pumice_writer_u64(pumice_writer* w, const char* key, uint64_t v);
 void pumice_writer_f64(pumice_writer* w, const char* key, double v);
 void pumice_writer_bool(pumice_writer* w, const char* key, int v);
 void pumice_writer_str(pumice_writer* w, const char* key, const char* s);
-void pumice_writer_tensor(pumice_writer* w, const char* name, int type, const void* data, int64_t bytes, const int64_t* dims, int ndim);
-typedef void (*pumice_stream_fill)(void* ctx, uint8_t* dst, int64_t offset, int64_t len);
-void pumice_writer_tensor_stream(pumice_writer* w, const char* name, int type, const int64_t* dims, int ndim, int64_t bytes, pumice_stream_fill fill, void* ctx);
+int pumice_writer_tensor(pumice_writer* w, const char* name, int type, const void* data, int64_t bytes, const int64_t* dims, int ndim);
+typedef int (*pumice_stream_fill)(void* ctx, uint8_t* dst, int64_t offset, int64_t len);
+int pumice_writer_tensor_stream(pumice_writer* w, const char* name, int type, const int64_t* dims, int ndim, int64_t bytes, pumice_stream_fill fill, void* ctx);
 void pumice_writer_str_array(pumice_writer* w, const char* name, const char* const* arr, int64_t count);
 void pumice_writer_i32(pumice_writer* w, const char* name, const int32_t* data, int64_t count);
-void pumice_writer_finish(pumice_writer* w);
+int pumice_writer_finish(pumice_writer* w);
 void pumice_writer_abort(pumice_writer* w);
 
 #endif

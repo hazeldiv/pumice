@@ -623,14 +623,15 @@ static void validateMatVec(session s, int K, int N) {
     destroyBuffer(s.dev.device, pb); destroyBuffer(s.dev.device, osb);
 }
 
-static void validateLmHeadQ8(session s, int K, int V) {
-    QuantType q = QUANT_Q8_256;
+static void validateLmHeadQuant(session s, int K, int V, QuantType q) {
     int block = quant_block(q);
+    int isQ8 = quant_is_q8(q);
+    int64_t dataBytes = isQ8 ? (int64_t)K * V : (int64_t)K * V / 2;
     float* x = getData(401, 1, K);
     float* W = getData(402, K, V);
-    QuantizedData qd = quantizeDataQ8(W, K, V, q);
+    QuantizedData qd = isQ8 ? quantizeDataQ8(W, K, V, q) : quantizeDataQ4(W, K, V, q);
     int scaleCount = (int)quant_scale_count(q, K, V);
-    uint8_t* tw = (uint8_t*)malloc((size_t)K * V);
+    uint8_t* tw = (uint8_t*)malloc((size_t)dataBytes);
     transpose_block16(qd.data, tw, K, V, q);
     uint16_t* sc = (uint16_t*)malloc(sizeof(uint16_t) * scaleCount);
     for (int i = 0; i < scaleCount; i++) sc[i] = float_to_fp16(qd.scale[i]);
@@ -639,23 +640,30 @@ static void validateLmHeadQ8(session s, int K, int V) {
     for (int n = 0; n < V; n++) {
         double acc = 0.0;
         for (int k = 0; k < K; k++) {
-            int8_t wv = (int8_t)qd.data[(size_t)k * V + n];
+            int wv;
+            if (isQ8) {
+                wv = (int8_t)qd.data[(size_t)k * V + n];
+            } else {
+                uint8_t byte = qd.data[(size_t)k * (V / 2) + n / 2];
+                int nib = (n & 1) ? (byte & 0x0F) : ((byte >> 4) & 0x0F);
+                wv = nib < 8 ? nib : nib - 16;
+            }
             acc += (double)x[k] * ((float)wv * qd.scale[(k / block) * V + n]);
         }
         ref[n] = (float)acc;
     }
 
     buffer xb = makeBuffer(s, x, (int64_t)K * 4);
-    buffer wb = makeBuffer(s, tw, (int64_t)K * V);
+    buffer wb = makeBuffer(s, tw, dataBytes);
     buffer sb = makeBuffer(s, sc, (int64_t)sizeof(uint16_t) * scaleCount);
     float* out = (float*)calloc((size_t)V, sizeof(float));
     buffer ob = makeBuffer(s, out, (int64_t)V * 4);
     buffer bufs[4] = {xb, wb, ob, sb};
-    int push[3] = {1, V, K};
-    runOp(s, "LMHead-GEMV-Plain-Q8.spv", bufs, 4, push, 3, (V + 255) / 256, 1);
+    int push[4] = {1, V, K, block};
+    runOp(s, isQ8 ? "LMHead-GEMV-Plain-Q8.spv" : "LMHead-GEMV-Plain-Q4.spv", bufs, 4, push, isQ8 ? 3 : 4, (V + 255) / 256, 1);
     readBuffer(s.dev.device, s.dev.physicalDevice, s.dev.queue, ob, out);
     char name[64];
-    snprintf(name, sizeof(name), "Qwen4 LmHeadQ8 K=%d V=%d", K, V);
+    snprintf(name, sizeof(name), "Qwen4 LmHead%s%s K=%d V=%d", isQ8 ? "Q8" : "Q4", isQ8 ? "" : (q == QUANT_Q4_32 ? "_32" : q == QUANT_Q4_64 ? "_64" : q == QUANT_Q4_128 ? "_128" : "_256"), K, V);
     reportMaxErr(name, out, ref, V);
 
     free(x); free(W); free(qd.data); free(qd.scale); free(tw); free(sc); free(ref); free(out);
@@ -864,7 +872,15 @@ void validation(void) {
     clearDescriptorCache(s.dev.device);
     validateMatVec(s, 2048, 260);
     clearDescriptorCache(s.dev.device);
-    validateLmHeadQ8(s, 2048, 4096);
+    validateLmHeadQuant(s, 2048, 4096, QUANT_Q8_256);
+    clearDescriptorCache(s.dev.device);
+    validateLmHeadQuant(s, 2048, 4096, QUANT_Q4_32);
+    clearDescriptorCache(s.dev.device);
+    validateLmHeadQuant(s, 2048, 4096, QUANT_Q4_64);
+    clearDescriptorCache(s.dev.device);
+    validateLmHeadQuant(s, 2048, 4096, QUANT_Q4_128);
+    clearDescriptorCache(s.dev.device);
+    validateLmHeadQuant(s, 2048, 4096, QUANT_Q4_256);
     clearDescriptorCache(s.dev.device);
     validateGdn(s, 2, 1, 128);
     clearDescriptorCache(s.dev.device);

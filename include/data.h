@@ -57,6 +57,7 @@ uint16_t float_to_bf16(float f);
 QuantizedData quantizeDataQ8(const float* src, int M, int N, QuantType q);
 QuantizedData quantizeDataQ4(const float* src, int M, int N, QuantType q);
 void transpose(const float* src, float* dest, int m, int n);
+void transposeInto(const float* src, float* dest, int srcRows, int srcCols, int destStride, int destOffset);
 void transpose_block16(const uint8_t* input, uint8_t* output, int M, int N, QuantType q);
 void free_quantized_data(QuantizedData q);
 

@@ -642,10 +642,16 @@ static void buildLmHead(generator* g, operation* ops, int* n, buffer* input, int
     model_weights* w = &g->w;
     const model_dims* d = g->dims;
     int q4 = (d->arch == ARCH_QWEN4);
-    int lmq8 = q4 && w->lmHeadQuant != QUANT_FP16;
-    buffer lmW = lmq8 ? w->lmHeadT.data : w->lmHead;
+    QuantType lmq = w->lmHeadQuant;
+    int lmqQ8 = q4 && quant_is_q8(lmq);
+    int lmqQ4 = q4 && quant_is_q4(lmq);
+    buffer lmW = (lmqQ8 || lmqQ4) ? w->lmHeadT.data : w->lmHead;
     if (g->sampling) {
-        if (lmq8) {
+        if (lmqQ4) {
+            buffer lmBufs[] = {*input, lmW, st->logits, w->lmHeadT.scale};
+            int pushL[] = {1, g->vocab, d->K, quant_block(lmq)};
+            addOp(ops, n, "LMHead-GEMV-Plain-Q4.spv", -1, lmBufs, 4, pushL, 4, (g->vocab + 255) / 256, 1);
+        } else if (lmqQ8) {
             buffer lmBufs[] = {*input, lmW, st->logits, w->lmHeadT.scale};
             int pushL[] = {1, g->vocab, d->K};
             addOp(ops, n, "LMHead-GEMV-Plain-Q8.spv", -1, lmBufs, 4, pushL, 3, (g->vocab + 255) / 256, 1);
@@ -659,7 +665,11 @@ static void buildLmHead(generator* g, operation* ops, int* n, buffer* input, int
             addOp(ops, n, "LMHead-GEMV-Q16.spv", -1, lmBufs, 4, pushL, 3, (g->vocab + 255) / 256, 1);
         }
     } else {
-        if (lmq8) {
+        if (lmqQ4) {
+            buffer lmBufs[] = {*input, lmW, st->maxValue, st->maxIndex, w->lmHeadT.scale};
+            int pushL[] = {1, g->vocab, d->K, quant_block(lmq)};
+            addOp(ops, n, "LMHead-GEMV-ArgMax-Plain-Q4.spv", -1, lmBufs, 5, pushL, 4, (g->vocab + 255) / 256, 1);
+        } else if (lmqQ8) {
             buffer lmBufs[] = {*input, lmW, st->maxValue, st->maxIndex, w->lmHeadT.scale};
             int pushL[] = {1, g->vocab, d->K};
             addOp(ops, n, "LMHead-GEMV-ArgMax-Plain-Q8.spv", -1, lmBufs, 5, pushL, 3, (g->vocab + 255) / 256, 1);
