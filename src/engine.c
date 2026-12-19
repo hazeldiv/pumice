@@ -420,6 +420,22 @@ typedef struct {
     void* ctx;
 } emitContext;
 
+static const char* specialTokenTag(TokenizerHandle tok, uint32_t token, size_t* outLen) {
+    const char* s = NULL;
+    size_t n = 0;
+    tokenizers_id_to_token(tok, token, &s, &n);
+    if (s == NULL) return NULL;
+    if (n == 7 && memcmp(s, "<think>", 7) == 0) {
+        *outLen = 7;
+        return "<think>";
+    }
+    if (n == 8 && memcmp(s, "</think>", 8) == 0) {
+        *outLen = 8;
+        return "</think>";
+    }
+    return NULL;
+}
+
 static void onToken(uint32_t token, void* ctx) {
     emitContext* ec = (emitContext*)ctx;
     engine* e = ec->e;
@@ -429,6 +445,9 @@ static void onToken(uint32_t token, void* ctx) {
     }
     e->sessionIds[e->sessionLen++] = token;
     appendId(e, token);
+    size_t tagLen = 0;
+    const char* tag = specialTokenTag(e->tok, token, &tagLen);
+    if (tag != NULL) ec->emit(ec->ctx, token, tag, tagLen);
     tokenizers_decode(e->tok, e->ids, e->idCount, 1);
     const char* data = NULL;
     size_t len = 0;

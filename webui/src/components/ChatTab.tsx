@@ -15,11 +15,16 @@ interface Props {
 
 export function visible(text: string, hide: boolean, thinking: boolean): string {
   if (!hide) return text;
-  const closed = text.replace(/<think>[\s\S]*?<\/think>/g, "");
+  let stripped = false;
+  const closed = text.replace(/<think>[\s\S]*?<\/think>/g, () => {
+    stripped = true;
+    return "";
+  });
   const open = closed.indexOf("<think>");
   if (open >= 0) return closed.slice(0, open);
-  const end = closed.indexOf("</think>");
+  const end = closed.lastIndexOf("</think>");
   if (end >= 0) return closed.slice(end + "</think>".length);
+  if (stripped) return closed;
   return thinking ? "" : closed;
 }
 
