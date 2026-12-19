@@ -1,0 +1,40 @@
+#version 450
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint slots;
+} dims;
+
+layout(set = 0, binding = 0) readonly restrict buffer Ids { uint ids[]; };
+layout(set = 0, binding = 1) writeonly restrict buffer GroupExpert { uint groupExpert[]; };
+layout(set = 0, binding = 2) writeonly restrict buffer GroupOffsets { uint offsets[]; };
+layout(set = 0, binding = 3) writeonly restrict buffer GroupOrder { uint order[]; };
+layout(set = 0, binding = 4) writeonly restrict buffer GroupCount { uint count[]; };
+
+shared uint assigned[256];
+
+void main() {
+    uint total = dims.M * dims.slots;
+    if (total > 256u) total = 256u;
+    for (uint i = 0u; i < total; i++) assigned[i] = 0u;
+    uint groups = 0u;
+    uint outp = 0u;
+    for (uint i = 0u; i < total; i++) {
+        if (assigned[i] != 0u) continue;
+        uint e = ids[i];
+        groupExpert[groups] = e;
+        offsets[groups] = outp;
+        for (uint j = i; j < total; j++) {
+            if (assigned[j] == 0u && ids[j] == e) {
+                assigned[j] = 1u;
+                order[outp] = j;
+                outp++;
+            }
+        }
+        groups++;
+    }
+    offsets[groups] = outp;
+    count[0] = groups;
+}

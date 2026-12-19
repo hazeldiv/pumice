@@ -1,0 +1,33 @@
+#version 450
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint startPos; uint k; uint samplingMode; uint pad; } p;
+
+layout(set = 0, binding = 0) readonly restrict buffer Spec { uint spec[]; };
+layout(set = 0, binding = 1) buffer Tokens { uint tokenIds[]; };
+layout(set = 0, binding = 2) buffer History { uint history[]; };
+layout(set = 0, binding = 3) readonly restrict buffer SamplerParams {
+    float temperature;
+    float repPenalty;
+    uint penaltyLength;
+    uint topK;
+    float topP;
+    float minP;
+    float presencePenalty;
+} sp;
+
+void main() {
+    uint accepted = spec[0];
+    uint finalTok = spec[2];
+    uint penLen = sp.penaltyLength;
+    if (penLen > 1024u) penLen = 1024u;
+    if (p.samplingMode != 0u && penLen > 0u) {
+        for (uint i = 0u; i < accepted; i++) {
+            uint tok = tokenIds[1u + i];
+            history[(p.startPos + 1u + i) % penLen] = tok;
+        }
+        history[(p.startPos + 1u + accepted) % penLen] = finalTok;
+    }
+    tokenIds[0] = finalTok;
+}

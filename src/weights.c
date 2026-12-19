@@ -1301,6 +1301,12 @@ static void expertPoolSplit(session s, expert_pool* p, const expert_pool_build* 
     p->vramExperts = vramCount;
     p->ramBase = vramCount;
     p->expertCount = experts;
+    p->rows = rows;
+    p->cols = cols;
+    p->q = b->ct->q;
+    p->dataStride = dataStride;
+    p->scaleStride = scaleStride;
+    p->ramExperts = ramCount;
     countBuffer(label, layer, p->vramData);
 }
 
@@ -2029,6 +2035,594 @@ int engramReadRowsParallel(engram_table* t, const int64_t* rows, int count, floa
     return ok;
 }
 
+static void mtpExportTensorGguf(pumice_writer* w, const char* name, const void* data, int64_t bytes, int type, const int64_t* dims, int ndim, const void* scale, int scaleCount) {
+    if (w == NULL) return;
+    pumice_writer_tensor(w, name, type, data, bytes, dims, ndim);
+    if (scale != NULL) {
+        char sub[160];
+        snprintf(sub, sizeof(sub), "%s.scale", name);
+        int64_t sd[1] = {scaleCount};
+        pumice_writer_tensor(w, sub, PUMICE_T_FP16, scale, (int64_t)scaleCount * 2, sd, 1);
+    }
+}
+
+static buffer mtpUploadF32Vec(session s, const float* v, int len, const char* label, int layer, pumice_writer* w) {
+    buffer b = createBufferNamed(s.dev.device, s.dev.physicalDevice, (void*)v, (int64_t)sizeof(float) * len, MEMORY_VRAM, label);
+    countBuffer(label, layer, b);
+    if (w != NULL) {
+        int64_t dims[1] = {len};
+        pumice_writer_tensor(w, label, PUMICE_T_F32, v, (int64_t)sizeof(float) * len, dims, 1);
+    }
+    return b;
+}
+
+static void mtpBuildPacked(const float* mat, int rows, int cols, QuantType q, uint8_t** outData, int64_t* outBytes, uint16_t** outScale, int* outScaleCount) {
+    int scaleCount = (int)quant_scale_count(q, rows, cols);
+    if (q == QUANT_FP16) {
+        int64_t elems = (int64_t)rows * cols;
+        uint16_t* fp = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)elems);
+        for (int64_t i = 0; i < elems; i++) fp[i] = float_to_fp16(mat[i]);
+        uint8_t* tr = (uint8_t*)malloc((size_t)elems * 2);
+        transpose_block16((uint8_t*)fp, tr, rows, cols, q);
+        free(fp);
+        *outData = tr;
+        *outBytes = elems * 2;
+        *outScale = NULL;
+        *outScaleCount = 0;
+        return;
+    }
+    int isQ8 = quant_is_q8(q);
+    int64_t bytes = (int64_t)rows * cols / (isQ8 ? 1 : 2);
+    uint8_t* raw = (uint8_t*)malloc((size_t)bytes);
+    uint16_t* scale = scaleCount > 0 ? (uint16_t*)malloc(sizeof(uint16_t) * (size_t)scaleCount) : NULL;
+    quantizeFloatsToBlocks(mat, rows, cols, q, 1.0f, raw, scale);
+    *outData = raw;
+    *outBytes = bytes;
+    *outScale = scale;
+    *outScaleCount = scaleCount;
+}
+
+static void mtpUploadMatrix(session s, tensor* t, const float* mat, int rows, int cols, QuantType q, const char* label, int layer, pumice_writer* w) {
+    uint8_t* data = NULL;
+    int64_t bytes = 0;
+    uint16_t* scale = NULL;
+    int scaleCount = 0;
+    mtpBuildPacked(mat, rows, cols, q, &data, &bytes, &scale, &scaleCount);
+    char dname[96], sname[96];
+    snprintf(dname, sizeof(dname), "%s_data", label);
+    t->data = createBufferNamed(s.dev.device, s.dev.physicalDevice, data, bytes, MEMORY_VRAM, dname);
+    countBuffer(label, layer, t->data);
+    registerWeightBuffer(&t->data);
+    if (scale != NULL) {
+        snprintf(sname, sizeof(sname), "%s_scale", label);
+        t->scale = createBufferNamed(s.dev.device, s.dev.physicalDevice, scale, (int64_t)sizeof(uint16_t) * scaleCount, MEMORY_VRAM, sname);
+        countBuffer(label, layer, t->scale);
+        registerWeightBuffer(&t->scale);
+    }
+    t->q = q;
+    t->rows = rows;
+    t->cols = cols;
+    if (w != NULL) {
+        int64_t dims[2] = {rows, cols};
+        int type = q == QUANT_FP16 ? PUMICE_T_FP16 : quant_is_q8(q) ? PUMICE_T_INT8 : PUMICE_T_INT4;
+        mtpExportTensorGguf(w, label, data, bytes, type, dims, 2, scale, scaleCount);
+    }
+    free(data);
+    free(scale);
+}
+
+static void mtpUploadFp16Matrix(session s, tensor* t, const float* mat, int rows, int cols, const char* label, int layer, pumice_writer* w) {
+    mtpUploadMatrix(s, t, mat, rows, cols, QUANT_FP16, label, layer, w);
+}
+
+static float* mtpReadGgufMat(gguf* g, const char* name, int inDim, int outDim) {
+    const gguf_tensor* t = gguf_find(g, name);
+    if (t == NULL) {
+        char msg[320];
+        snprintf(msg, sizeof(msg), "mtp missing tensor %s", name);
+        fatal(msg);
+    }
+    int64_t n = 0;
+    float* src = gguf_tensor_load_f32(g, t, &n);
+    if (src == NULL || n != (int64_t)inDim * outDim) {
+        free(src);
+        char msg[320];
+        snprintf(msg, sizeof(msg), "mtp matrix mismatch %s", name);
+        fatal(msg);
+    }
+    float* eng = (float*)malloc(sizeof(float) * (size_t)inDim * outDim);
+    transpose(src, eng, outDim, inDim);
+    free(src);
+    return eng;
+}
+
+static float* mtpReadGgufVec(gguf* g, const char* name, int len) {
+    const gguf_tensor* t = gguf_find(g, name);
+    if (t == NULL) {
+        char msg[320];
+        snprintf(msg, sizeof(msg), "mtp missing tensor %s", name);
+        fatal(msg);
+    }
+    int64_t n = 0;
+    float* v = gguf_tensor_load_f32(g, t, &n);
+    if (v == NULL || n != len) {
+        free(v);
+        char msg[320];
+        snprintf(msg, sizeof(msg), "mtp vector mismatch %s", name);
+        fatal(msg);
+    }
+    return v;
+}
+
+static float* mtpAttnProj(gguf* g, int L, const model_dims* d) {
+    char qn[128], kn[128], vn[128];
+    snprintf(qn, sizeof(qn), "blk.%d.attn_q.weight", L);
+    snprintf(kn, sizeof(kn), "blk.%d.attn_k.weight", L);
+    snprintf(vn, sizeof(vn), "blk.%d.attn_v.weight", L);
+    int hd = d->headDim;
+    int qCols = 2 * d->heads * hd;
+    int kvCols = d->kvHeads * hd;
+    float* qg = mtpReadGgufMat(g, qn, d->K, qCols);
+    float* k = mtpReadGgufMat(g, kn, d->K, kvCols);
+    float* v = mtpReadGgufMat(g, vn, d->K, kvCols);
+    float* eng = (float*)malloc(sizeof(float) * (size_t)d->K * d->qkvN);
+    for (int r = 0; r < d->K; r++) {
+        float* dst = eng + (size_t)r * d->qkvN;
+        const float* qrow = qg + (size_t)r * qCols;
+        for (int c = 0; c < d->qOff; c++) {
+            int head = c / hd, dim = c % hd;
+            dst[c] = qrow[head * (2 * hd) + dim];
+        }
+        for (int c = 0; c < d->qOff; c++) {
+            int head = c / hd, dim = c % hd;
+            dst[d->gOff + c] = qrow[head * (2 * hd) + hd + dim];
+        }
+        memcpy(dst + d->kOff, k + (size_t)r * kvCols, sizeof(float) * kvCols);
+        memcpy(dst + d->vOff, v + (size_t)r * kvCols, sizeof(float) * kvCols);
+    }
+    free(qg);
+    free(k);
+    free(v);
+    return eng;
+}
+
+static void mtpBuildPoolData(const float* gateRaw, const float* upRaw, int64_t expertIdx, int rows, int colsHalf, int block, QuantType q, uint8_t* dst, uint16_t* dstScale, int scaleCount) {
+    int cols = 2 * colsHalf;
+    float* eng = (float*)malloc(sizeof(float) * (size_t)rows * cols);
+    const float* g = gateRaw + expertIdx * (int64_t)colsHalf * rows;
+    const float* u = upRaw + expertIdx * (int64_t)colsHalf * rows;
+    for (int c = 0; c < colsHalf; c++) {
+        for (int r = 0; r < rows; r++) {
+            eng[(size_t)r * cols + c] = g[(size_t)c * rows + r];
+            eng[(size_t)r * cols + colsHalf + c] = u[(size_t)c * rows + r];
+        }
+    }
+    quantizeFloatsToBlocks(eng, rows, cols, q, 1.0f, dst, dstScale);
+    free(eng);
+    (void)block;
+    (void)scaleCount;
+}
+
+static void mtpBuildDownData(const float* downRaw, int64_t expertIdx, int rows, int cols, QuantType q, uint8_t* dst, uint16_t* dstScale) {
+    float* eng = (float*)malloc(sizeof(float) * (size_t)rows * cols);
+    const float* d = downRaw + expertIdx * (int64_t)cols * rows;
+    for (int c = 0; c < cols; c++) {
+        for (int r = 0; r < rows; r++) {
+            eng[(size_t)r * cols + c] = d[(size_t)c * rows + r];
+        }
+    }
+    quantizeFloatsToBlocks(eng, rows, cols, q, 1.0f, dst, dstScale);
+    free(eng);
+}
+
+static void mtpLoadFromGguf(session s, model_config* spec, model_weights* w, pumice_writer* mw) {
+    const model_dims* d = &spec->dims;
+    int L = d->layerCount;
+    gguf g;
+    if (gguf_open(&g, spec->mtpPath, NULL, 0) != 0) fatal("cannot open MTP gguf");
+    QuantType q = spec->mtpQ;
+    QuantType eq = quant_is_q4(q) ? q : QUANT_Q4_256;
+    char label[96];
+
+    snprintf(label, sizeof(label), "mtp_enorm_%d", L);
+    float* v = mtpReadGgufVec(&g, "blk.40.nextn.enorm.weight", d->K);
+    w->mtpEnorm = mtpUploadF32Vec(s, v, d->K, label, L, mw);
+    registerWeightBufferSmall(&w->mtpEnorm);
+    free(v);
+    snprintf(label, sizeof(label), "mtp_hnorm_%d", L);
+    v = mtpReadGgufVec(&g, "blk.40.nextn.hnorm.weight", d->resN);
+    w->mtpHnorm = mtpUploadF32Vec(s, v, d->resN, label, L, mw);
+    registerWeightBufferSmall(&w->mtpHnorm);
+    free(v);
+    float* eh = mtpReadGgufMat(&g, "blk.40.nextn.eh_proj.weight", 2 * d->K, d->K);
+    mtpUploadFp16Matrix(s, &w->mtpEhProj, eh, 2 * d->K, d->K, "mtpEhProj", L, mw);
+    free(eh);
+
+    float* proj = mtpAttnProj(&g, L, d);
+    mtpUploadMatrix(s, &w->proj[L], proj, d->K, d->qkvN, q, "proj_40", L, mw);
+    free(proj);
+    float* out = mtpReadGgufMat(&g, "blk.40.attn_output.weight", d->qOff, d->K);
+    mtpUploadMatrix(s, &w->out[L], out, d->qOff, d->K, q, "out_40", L, mw);
+    free(out);
+
+    v = mtpReadGgufVec(&g, "blk.40.attn_q_norm.weight", d->headDim);
+    w->qNorm[L] = mtpUploadF32Vec(s, v, d->headDim, "qNorm_40", L, mw);
+    registerWeightBufferSmall(&w->qNorm[L]);
+    free(v);
+    v = mtpReadGgufVec(&g, "blk.40.attn_k_norm.weight", d->headDim);
+    w->kNorm[L] = mtpUploadF32Vec(s, v, d->headDim, "kNorm_40", L, mw);
+    registerWeightBufferSmall(&w->kNorm[L]);
+    free(v);
+    v = mtpReadGgufVec(&g, "blk.40.hc_attn_norm.weight", d->resN);
+    w->hcAttn[L].norm = mtpUploadF32Vec(s, v, d->resN, "hcAttnNorm_40", L, mw);
+    registerWeightBufferSmall(&w->hcAttn[L].norm);
+    free(v);
+    v = mtpReadGgufVec(&g, "blk.40.hc_ffn_norm.weight", d->resN);
+    w->hcFfn[L].norm = mtpUploadF32Vec(s, v, d->resN, "hcFfnNorm_40", L, mw);
+    registerWeightBufferSmall(&w->hcFfn[L].norm);
+    free(v);
+
+    float* hcAd = mtpReadGgufMat(&g, "blk.40.hc_attn_down_inject.weight", d->resN, d->hcLowrank + d->hcCount);
+    mtpUploadFp16Matrix(s, &w->hcAttn[L].downInject, hcAd, d->resN, d->hcLowrank + d->hcCount, "hcAttnDown_40", L, mw);
+    free(hcAd);
+    float* hcAu = mtpReadGgufMat(&g, "blk.40.hc_attn_up.weight", d->hcLowrank, d->resN);
+    mtpUploadFp16Matrix(s, &w->hcAttn[L].up, hcAu, d->hcLowrank, d->resN, "hcAttnUp_40", L, mw);
+    free(hcAu);
+    float* hcFd = mtpReadGgufMat(&g, "blk.40.hc_ffn_down_inject.weight", d->resN, d->hcLowrank + d->hcCount);
+    mtpUploadFp16Matrix(s, &w->hcFfn[L].downInject, hcFd, d->resN, d->hcLowrank + d->hcCount, "hcFfnDown_40", L, mw);
+    free(hcFd);
+    float* hcFu = mtpReadGgufMat(&g, "blk.40.hc_ffn_up.weight", d->hcLowrank, d->resN);
+    mtpUploadFp16Matrix(s, &w->hcFfn[L].up, hcFu, d->hcLowrank, d->resN, "hcFfnUp_40", L, mw);
+    free(hcFu);
+
+    int idxCols = d->indexerHeads * d->indexerHeadDim;
+    float* iq = mtpReadGgufMat(&g, "blk.40.indexer.q_proj.weight", d->K, idxCols);
+    mtpUploadMatrix(s, &w->indexerQ[L], iq, d->K, idxCols, q, "idxQ_40", L, mw);
+    free(iq);
+    float* ik = mtpReadGgufMat(&g, "blk.40.indexer.k_proj.weight", d->K, d->indexerHeadDim);
+    mtpUploadMatrix(s, &w->indexerK[L], ik, d->K, d->indexerHeadDim, q, "idxK_40", L, mw);
+    free(ik);
+    v = mtpReadGgufVec(&g, "blk.40.indexer.q_norm.weight", d->indexerHeadDim);
+    w->indexerQNorm[L] = mtpUploadF32Vec(s, v, d->indexerHeadDim, "idxQNorm_40", L, mw);
+    registerWeightBufferSmall(&w->indexerQNorm[L]);
+    free(v);
+    v = mtpReadGgufVec(&g, "blk.40.indexer.k_norm.weight", d->indexerHeadDim);
+    w->indexerKNorm[L] = mtpUploadF32Vec(s, v, d->indexerHeadDim, "idxKNorm_40", L, mw);
+    registerWeightBufferSmall(&w->indexerKNorm[L]);
+    free(v);
+
+    float* hn = mtpReadGgufVec(&g, "blk.40.nextn.hc_head_norm.weight", d->resN);
+    w->mtpHead.norm = mtpUploadF32Vec(s, hn, d->resN, "mtpHeadNorm", L, mw);
+    registerWeightBufferSmall(&w->mtpHead.norm);
+    free(hn);
+    float* hd = mtpReadGgufMat(&g, "blk.40.nextn.hc_head_down.weight", d->resN, d->hcLowrank);
+    mtpUploadFp16Matrix(s, &w->mtpHead.downInject, hd, d->resN, d->hcLowrank, "mtpHeadDown", L, mw);
+    free(hd);
+    float* hu = mtpReadGgufMat(&g, "blk.40.nextn.hc_head_up.weight", d->hcLowrank, d->resN);
+    mtpUploadFp16Matrix(s, &w->mtpHead.up, hu, d->hcLowrank, d->resN, "mtpHeadUp", L, mw);
+    free(hu);
+
+    float* routerSrc = mtpReadGgufVec(&g, "blk.40.ffn_gate_inp.weight", d->K * d->experts);
+    uint16_t* routerFp16 = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)d->K * d->experts);
+    for (int e = 0; e < d->experts; e++) {
+        for (int k = 0; k < d->K; k++) {
+            routerFp16[(size_t)k * d->experts + e] = float_to_fp16(routerSrc[(size_t)e * d->K + k]);
+        }
+    }
+    uint16_t* routerEng = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)d->K * d->experts);
+    transpose_block16((uint8_t*)routerFp16, (uint8_t*)routerEng, d->K, d->experts, QUANT_FP16);
+    w->router[L] = createBufferNamed(s.dev.device, s.dev.physicalDevice, routerEng, (int64_t)sizeof(uint16_t) * d->K * d->experts, MEMORY_VRAM, "router_40");
+    countBuffer("router_40", L, w->router[L]);
+    registerWeightBufferSmall(&w->router[L]);
+    if (mw != NULL) {
+        int64_t dims[2] = {d->K, d->experts};
+        pumice_writer_tensor(mw, "router_40", PUMICE_T_FP16, routerEng, (int64_t)sizeof(uint16_t) * d->K * d->experts, dims, 2);
+    }
+    free(routerSrc);
+    free(routerFp16);
+    free(routerEng);
+
+    float* sgSrc = mtpReadGgufVec(&g, "blk.40.ffn_gate_inp_shexp.weight", d->K);
+    uint16_t* sgEng = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)d->K);
+    for (int k = 0; k < d->K; k++) sgEng[k] = float_to_fp16(sgSrc[k]);
+    uint16_t* sgTr = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)d->K);
+    transpose_block16((uint8_t*)sgEng, (uint8_t*)sgTr, d->K, 1, QUANT_FP16);
+    w->sharedGate[L] = createBufferNamed(s.dev.device, s.dev.physicalDevice, sgTr, (int64_t)sizeof(uint16_t) * d->K, MEMORY_VRAM, "sgGate_40");
+    countBuffer("sgGate_40", L, w->sharedGate[L]);
+    registerWeightBufferSmall(&w->sharedGate[L]);
+    if (mw != NULL) {
+        int64_t dims[2] = {d->K, 1};
+        pumice_writer_tensor(mw, "sgGate_40", PUMICE_T_FP16, sgTr, (int64_t)sizeof(uint16_t) * d->K, dims, 2);
+    }
+    free(sgSrc);
+    free(sgEng);
+    free(sgTr);
+
+    int experts = d->experts + 1;
+    int64_t guRows = d->K;
+    int guCols = 2 * d->moeI;
+    int64_t dnRows = d->moeI;
+    int dnCols = d->K;
+    int64_t guDataBytes = guRows * guCols / (quant_is_q8(eq) ? 1 : 2);
+    int64_t dnDataBytes = dnRows * dnCols / (quant_is_q8(eq) ? 1 : 2);
+    int guScaleCount = (int)quant_scale_count(eq, (int)guRows, guCols);
+    int dnScaleCount = (int)quant_scale_count(eq, (int)dnRows, dnCols);
+    uint8_t* guPool = (uint8_t*)malloc((size_t)guDataBytes * (size_t)experts);
+    uint16_t* guScale = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)guScaleCount * (size_t)experts);
+    uint8_t* dnPool = (uint8_t*)malloc((size_t)dnDataBytes * (size_t)experts);
+    uint16_t* dnScale = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)dnScaleCount * (size_t)experts);
+    float* gateRaw = mtpReadGgufVec(&g, "blk.40.ffn_gate_exps.weight", (int64_t)d->experts * d->moeI * d->K);
+    float* upRaw = mtpReadGgufVec(&g, "blk.40.ffn_up_exps.weight", (int64_t)d->experts * d->moeI * d->K);
+    for (int e = 0; e < d->experts; e++) {
+        mtpBuildPoolData(gateRaw, upRaw, e, (int)guRows, d->moeI, quant_block(eq), eq,
+                         guPool + (size_t)e * (size_t)guDataBytes,
+                         guScale + (size_t)e * (size_t)guScaleCount, guScaleCount);
+    }
+    free(gateRaw);
+    free(upRaw);
+    float* sgGate = mtpReadGgufVec(&g, "blk.40.ffn_gate_shexp.weight", (int64_t)d->moeI * d->K);
+    float* sgUp = mtpReadGgufVec(&g, "blk.40.ffn_up_shexp.weight", (int64_t)d->moeI * d->K);
+    {
+        float* eng = (float*)malloc(sizeof(float) * (size_t)guRows * guCols);
+        for (int c = 0; c < d->moeI; c++) {
+            for (int r = 0; r < d->K; r++) {
+                eng[(size_t)r * guCols + c] = sgGate[(size_t)c * d->K + r];
+                eng[(size_t)r * guCols + d->moeI + c] = sgUp[(size_t)c * d->K + r];
+            }
+        }
+        uint8_t* raw = (uint8_t*)malloc((size_t)guDataBytes);
+        quantizeFloatsToBlocks(eng, (int)guRows, guCols, eq, 1.0f, raw, guScale + (size_t)d->experts * (size_t)guScaleCount);
+        memcpy(guPool + (size_t)d->experts * (size_t)guDataBytes, raw, (size_t)guDataBytes);
+        free(raw);
+        free(eng);
+    }
+    free(sgGate);
+    free(sgUp);
+    float* downRaw = mtpReadGgufVec(&g, "blk.40.ffn_down_exps.weight", (int64_t)d->experts * d->moeI * d->K);
+    for (int e = 0; e < d->experts; e++) {
+        mtpBuildDownData(downRaw, e, (int)dnRows, dnCols, eq,
+                         dnPool + (size_t)e * (size_t)dnDataBytes,
+                         dnScale + (size_t)e * (size_t)dnScaleCount);
+    }
+    free(downRaw);
+    float* sgDown = mtpReadGgufVec(&g, "blk.40.ffn_down_shexp.weight", (int64_t)d->moeI * d->K);
+    {
+        float* eng = (float*)malloc(sizeof(float) * (size_t)dnRows * dnCols);
+        for (int c = 0; c < d->K; c++) {
+            for (int r = 0; r < d->moeI; r++) {
+                eng[(size_t)r * dnCols + c] = sgDown[(size_t)c * d->moeI + r];
+            }
+        }
+        uint8_t* raw = (uint8_t*)malloc((size_t)dnDataBytes);
+        quantizeFloatsToBlocks(eng, (int)dnRows, dnCols, eq, 1.0f, raw, dnScale + (size_t)d->experts * (size_t)dnScaleCount);
+        memcpy(dnPool + (size_t)d->experts * (size_t)dnDataBytes, raw, (size_t)dnDataBytes);
+        free(raw);
+        free(eng);
+    }
+    free(sgDown);
+
+    expert_pool_build gu = {0};
+    expert_pool_build dn = {0};
+    cachedTensor guCt = {0};
+    cachedTensor dnCt = {0};
+    guCt.q = eq;
+    guCt.rows = (int)guRows;
+    guCt.cols = guCols;
+    guCt.data = guPool;
+    guCt.dataBytes = (int)(guDataBytes * experts);
+    guCt.scale = guScale;
+    guCt.scaleCount = guScaleCount * experts;
+    dnCt.q = eq;
+    dnCt.rows = (int)dnRows;
+    dnCt.cols = dnCols;
+    dnCt.data = dnPool;
+    dnCt.dataBytes = (int)(dnDataBytes * experts);
+    dnCt.scale = dnScale;
+    dnCt.scaleCount = dnScaleCount * experts;
+    gu.ct = &guCt;
+    gu.rows = (int)guRows;
+    gu.cols = guCols;
+    gu.experts = experts;
+    dn.ct = &dnCt;
+    dn.rows = (int)dnRows;
+    dn.cols = dnCols;
+    dn.experts = experts;
+    expertPoolSplit(s, &w->guPool[L], &gu, spec->expertsVram, L, "guPool_");
+    expertPoolSplit(s, &w->dnPool[L], &dn, spec->expertsVram, L, "dnPool_");
+
+    if (mw != NULL) {
+        int64_t gd[3] = {experts, guRows, guCols};
+        mtpExportTensorGguf(mw, "guPool_40", guPool, guDataBytes * experts, quant_is_q8(eq) ? PUMICE_T_INT8 : PUMICE_T_INT4, gd, 3, guScale, guScaleCount * experts);
+        int64_t dd[3] = {experts, dnRows, dnCols};
+        mtpExportTensorGguf(mw, "dnPool_40", dnPool, dnDataBytes * experts, quant_is_q8(eq) ? PUMICE_T_INT8 : PUMICE_T_INT4, dd, 3, dnScale, dnScaleCount * experts);
+    }
+    free(guPool);
+    free(guScale);
+    free(dnPool);
+    free(dnScale);
+
+    float* ones = (float*)malloc(sizeof(float) * (size_t)d->K);
+    for (int i = 0; i < d->K; i++) ones[i] = 1.0f;
+    w->gammaIn[L] = createBufferNamed(s.dev.device, s.dev.physicalDevice, ones, sizeof(float) * d->K, MEMORY_VRAM, "gammaIn_40");
+    w->gammaF[L] = createBufferNamed(s.dev.device, s.dev.physicalDevice, ones, sizeof(float) * d->K, MEMORY_VRAM, "gammaF_40");
+    registerWeightBufferSmall(&w->gammaIn[L]);
+    registerWeightBufferSmall(&w->gammaF[L]);
+    free(ones);
+    gguf_close(&g);
+}
+
+static void* mtpPumiceTensor(pumice* h, const char* name, int64_t* outBytes) {
+    const pumice_tensor* t = pumice_tensor_find(h, name);
+    if (t == NULL) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "mtp pumice missing %s", name);
+        fatal(msg);
+    }
+    void* p = pumice_tensor_read(h, t, outBytes);
+    if (p == NULL) fatal("mtp pumice read failed");
+    return p;
+}
+
+static buffer mtpPumiceF32Vec(session s, pumice* h, const char* name, int len, int layer) {
+    int64_t bytes = 0;
+    float* v = (float*)mtpPumiceTensor(h, name, &bytes);
+    if (bytes != (int64_t)sizeof(float) * len) fatal("mtp pumice vector size mismatch");
+    buffer b = createBufferNamed(s.dev.device, s.dev.physicalDevice, v, bytes, MEMORY_VRAM, name);
+    countBuffer(name, layer, b);
+    free(v);
+    return b;
+}
+
+static void mtpPumiceMatrix(session s, pumice* h, tensor* t, const char* name, int rows, int cols, QuantType q, int layer) {
+    int64_t bytes = 0;
+    void* data = mtpPumiceTensor(h, name, &bytes);
+    int64_t expect = q == QUANT_FP16 ? (int64_t)rows * cols * 2 : quant_is_q8(q) ? (int64_t)rows * cols : (int64_t)rows * cols / 2;
+    if (bytes != expect) fatal("mtp pumice matrix size mismatch");
+    char dn[128];
+    snprintf(dn, sizeof(dn), "%s_data", name);
+    t->data = createBufferNamed(s.dev.device, s.dev.physicalDevice, data, bytes, MEMORY_VRAM, dn);
+    countBuffer(name, layer, t->data);
+    registerWeightBuffer(&t->data);
+    free(data);
+    if (q != QUANT_FP16) {
+        char sn[160];
+        snprintf(sn, sizeof(sn), "%s.scale", name);
+        int64_t sb = 0;
+        void* sc = mtpPumiceTensor(h, sn, &sb);
+        int scCount = (int)quant_scale_count(q, rows, cols);
+        if (sb != (int64_t)scCount * 2) fatal("mtp pumice scale size mismatch");
+        char sbn[128];
+        snprintf(sbn, sizeof(sbn), "%s_scale", name);
+        t->scale = createBufferNamed(s.dev.device, s.dev.physicalDevice, sc, sb, MEMORY_VRAM, sbn);
+        countBuffer(name, layer, t->scale);
+        registerWeightBuffer(&t->scale);
+        free(sc);
+    }
+    t->q = q;
+    t->rows = rows;
+    t->cols = cols;
+}
+
+static void mtpPumiceFp16Matrix(session s, pumice* h, tensor* t, const char* name, int rows, int cols, int layer) {
+    mtpPumiceMatrix(s, h, t, name, rows, cols, QUANT_FP16, layer);
+}
+
+static buffer mtpPumiceFp16Vec(session s, pumice* h, const char* name, int len, int layer) {
+    int64_t bytes = 0;
+    void* v = mtpPumiceTensor(h, name, &bytes);
+    if (bytes != (int64_t)len * 2) fatal("mtp pumice fp16 vector size mismatch");
+    buffer b = createBufferNamed(s.dev.device, s.dev.physicalDevice, v, bytes, MEMORY_VRAM, name);
+    countBuffer(name, layer, b);
+    free(v);
+    return b;
+}
+
+static void mtpPumicePool(session s, pumice* h, model_config* spec, model_weights* w, int L, const char* name, int rows, int cols, QuantType eq) {
+    int experts = spec->dims.experts + 1;
+    int blue = quant_is_q8(eq) ? 1 : 2;
+    int64_t dataBytes = (int64_t)rows * cols / blue;
+    int64_t bytes = 0;
+    uint8_t* data = (uint8_t*)mtpPumiceTensor(h, name, &bytes);
+    if (bytes != dataBytes * experts) fatal("mtp pumice pool size mismatch");
+    char sn[160];
+    snprintf(sn, sizeof(sn), "%s.scale", name);
+    int64_t sb = 0;
+    void* scale = mtpPumiceTensor(h, sn, &sb);
+    int scCount = (int)quant_scale_count(eq, rows, cols) * experts;
+    if (sb != (int64_t)scCount * 2) fatal("mtp pumice pool scale mismatch");
+    cachedTensor ct = {0};
+    ct.q = eq;
+    ct.rows = rows;
+    ct.cols = cols;
+    ct.data = data;
+    ct.dataBytes = (int)bytes;
+    ct.scale = scale;
+    ct.scaleCount = scCount;
+    expert_pool_build b = {0};
+    b.ct = &ct;
+    b.rows = rows;
+    b.cols = cols;
+    b.experts = experts;
+    if (strcmp(name, "guPool_40") == 0) expertPoolSplit(s, &w->guPool[L], &b, spec->expertsVram, L, "guPool_");
+    else expertPoolSplit(s, &w->dnPool[L], &b, spec->expertsVram, L, "dnPool_");
+    free(data);
+    free(scale);
+}
+
+static void mtpLoadFromPumice(session s, model_config* spec, model_weights* w) {
+    const model_dims* d = &spec->dims;
+    int L = d->layerCount;
+    pumice h;
+    if (pumice_open(&h, spec->mtpPath) != 0) fatal("cannot open MTP pumice");
+    QuantType q = spec->mtpQ;
+    QuantType eq = quant_is_q4(q) ? q : QUANT_Q4_256;
+    w->mtpEnorm = mtpPumiceF32Vec(s, &h, "mtp_enorm_40", d->K, L);
+    registerWeightBufferSmall(&w->mtpEnorm);
+    w->mtpHnorm = mtpPumiceF32Vec(s, &h, "mtp_hnorm_40", d->resN, L);
+    registerWeightBufferSmall(&w->mtpHnorm);
+    mtpPumiceFp16Matrix(s, &h, &w->mtpEhProj, "mtpEhProj", 2 * d->K, d->K, L);
+    mtpPumiceMatrix(s, &h, &w->proj[L], "proj_40", d->K, d->qkvN, q, L);
+    mtpPumiceMatrix(s, &h, &w->out[L], "out_40", d->qOff, d->K, q, L);
+    w->qNorm[L] = mtpPumiceF32Vec(s, &h, "qNorm_40", d->headDim, L);
+    registerWeightBufferSmall(&w->qNorm[L]);
+    w->kNorm[L] = mtpPumiceF32Vec(s, &h, "kNorm_40", d->headDim, L);
+    registerWeightBufferSmall(&w->kNorm[L]);
+    w->hcAttn[L].norm = mtpPumiceF32Vec(s, &h, "hcAttnNorm_40", d->resN, L);
+    registerWeightBufferSmall(&w->hcAttn[L].norm);
+    w->hcFfn[L].norm = mtpPumiceF32Vec(s, &h, "hcFfnNorm_40", d->resN, L);
+    registerWeightBufferSmall(&w->hcFfn[L].norm);
+    mtpPumiceFp16Matrix(s, &h, &w->hcAttn[L].downInject, "hcAttnDown_40", d->resN, d->hcLowrank + d->hcCount, L);
+    mtpPumiceFp16Matrix(s, &h, &w->hcAttn[L].up, "hcAttnUp_40", d->hcLowrank, d->resN, L);
+    mtpPumiceFp16Matrix(s, &h, &w->hcFfn[L].downInject, "hcFfnDown_40", d->resN, d->hcLowrank + d->hcCount, L);
+    mtpPumiceFp16Matrix(s, &h, &w->hcFfn[L].up, "hcFfnUp_40", d->hcLowrank, d->resN, L);
+    int idxCols = d->indexerHeads * d->indexerHeadDim;
+    mtpPumiceMatrix(s, &h, &w->indexerQ[L], "idxQ_40", d->K, idxCols, q, L);
+    mtpPumiceMatrix(s, &h, &w->indexerK[L], "idxK_40", d->K, d->indexerHeadDim, q, L);
+    w->indexerQNorm[L] = mtpPumiceF32Vec(s, &h, "idxQNorm_40", d->indexerHeadDim, L);
+    registerWeightBufferSmall(&w->indexerQNorm[L]);
+    w->indexerKNorm[L] = mtpPumiceF32Vec(s, &h, "idxKNorm_40", d->indexerHeadDim, L);
+    registerWeightBufferSmall(&w->indexerKNorm[L]);
+    w->mtpHead.norm = mtpPumiceF32Vec(s, &h, "mtpHeadNorm", d->resN, L);
+    registerWeightBufferSmall(&w->mtpHead.norm);
+    mtpPumiceFp16Matrix(s, &h, &w->mtpHead.downInject, "mtpHeadDown", d->resN, d->hcLowrank, L);
+    mtpPumiceFp16Matrix(s, &h, &w->mtpHead.up, "mtpHeadUp", d->hcLowrank, d->resN, L);
+    w->router[L] = mtpPumiceFp16Vec(s, &h, "router_40", d->K * d->experts, L);
+    registerWeightBufferSmall(&w->router[L]);
+    w->sharedGate[L] = mtpPumiceFp16Vec(s, &h, "sgGate_40", d->K, L);
+    registerWeightBufferSmall(&w->sharedGate[L]);
+    mtpPumicePool(s, &h, spec, w, L, "guPool_40", d->K, 2 * d->moeI, eq);
+    mtpPumicePool(s, &h, spec, w, L, "dnPool_40", d->moeI, d->K, eq);
+    float* ones = (float*)malloc(sizeof(float) * (size_t)d->K);
+    for (int i = 0; i < d->K; i++) ones[i] = 1.0f;
+    w->gammaIn[L] = createBufferNamed(s.dev.device, s.dev.physicalDevice, ones, sizeof(float) * d->K, MEMORY_VRAM, "gammaIn_40");
+    w->gammaF[L] = createBufferNamed(s.dev.device, s.dev.physicalDevice, ones, sizeof(float) * d->K, MEMORY_VRAM, "gammaF_40");
+    registerWeightBufferSmall(&w->gammaIn[L]);
+    registerWeightBufferSmall(&w->gammaF[L]);
+    free(ones);
+    pumice_close(&h);
+}
+
+static void loadMtpLayer(session s, model_config* spec, model_weights* w) {
+    pumice_writer* mw = NULL;
+    if (pumice_path_is_file(spec->mtpPath)) {
+        mtpLoadFromPumice(s, spec, w);
+        return;
+    }
+    if (spec->mtpExport) {
+        mw = pumice_writer_open(spec->mtpExportPath);
+        if (mw == NULL) fatal("cannot create MTP pumice export");
+        pumice_writer_u32(mw, "pumice.has_mtp", 1);
+        pumice_writer_u32(mw, "pumice.mtp_quant", (uint32_t)spec->mtpQ);
+        pumice_writer_u64(mw, "pumice.target_fingerprint", pumice_fingerprint(spec));
+        pumice_writer_u32(mw, "pumice.mtp_layer", (uint32_t)spec->dims.layerCount);
+    }
+    mtpLoadFromGguf(s, spec, w, mw);
+    if (mw != NULL) {
+        if (!pumice_writer_finish(mw)) fatal("cannot write MTP pumice export");
+        fprintf(stderr, "MTP export: %s\n", spec->mtpExportPath);
+    }
+}
+
 model_weights createWeights(session s, const model_config* spec, const char* weightDir, int verbose) {
     model_weights w = {0};
     const model_dims* d = &spec->dims;
@@ -2124,8 +2718,9 @@ model_weights createWeights(session s, const model_config* spec, const char* wei
     }
 
     int V = d->vocab;
+    int totalLayers = d->layerCount + (spec->mtpEnabled ? d->mtpLayerCount : 0);
     w.vocab = V;
-    w.layerCount = d->layerCount;
+    w.layerCount = totalLayers;
 
     hasHead = findVocabFile(modelDir, "lm_head", V, headPath, sizeof(headPath));
     hasEmbed = findVocabFile(modelDir, "embed_tokens", V, embedPath, sizeof(embedPath));
@@ -2134,43 +2729,43 @@ model_weights createWeights(session s, const model_config* spec, const char* wei
         hasEmbed = findVocabFile(modelDir, "lm_head", V, embedPath, sizeof(embedPath));
     }
 
-    w.layerBufs = (buffer*)calloc((size_t)d->layerCount * 13, sizeof(buffer));
+    w.layerBufs = (buffer*)calloc((size_t)totalLayers * 13, sizeof(buffer));
     if (w.layerBufs == NULL) {
         bufferAllocFail("out of host memory: weight layer table");
         return w;
     }
-    w.gammaIn = w.layerBufs + 0 * d->layerCount;
-    w.gammaF = w.layerBufs + 1 * d->layerCount;
-    w.qNorm = w.layerBufs + 2 * d->layerCount;
-    w.kNorm = w.layerBufs + 3 * d->layerCount;
-    w.conv = w.layerBufs + 4 * d->layerCount;
-    w.aLog = w.layerBufs + 5 * d->layerCount;
-    w.dtBias = w.layerBufs + 6 * d->layerCount;
-    w.attnNorm = w.layerBufs + 7 * d->layerCount;
-    w.tensorBufs = (tensor*)calloc((size_t)d->layerCount * 5, sizeof(tensor));
+    w.gammaIn = w.layerBufs + 0 * totalLayers;
+    w.gammaF = w.layerBufs + 1 * totalLayers;
+    w.qNorm = w.layerBufs + 2 * totalLayers;
+    w.kNorm = w.layerBufs + 3 * totalLayers;
+    w.conv = w.layerBufs + 4 * totalLayers;
+    w.aLog = w.layerBufs + 5 * totalLayers;
+    w.dtBias = w.layerBufs + 6 * totalLayers;
+    w.attnNorm = w.layerBufs + 7 * totalLayers;
+    w.tensorBufs = (tensor*)calloc((size_t)totalLayers * 5, sizeof(tensor));
     if (w.tensorBufs == NULL) {
         bufferAllocFail("out of host memory: weight tensor table");
         return w;
     }
-    w.proj = w.tensorBufs + 0 * d->layerCount;
-    w.out = w.tensorBufs + 1 * d->layerCount;
-    w.gate = w.tensorBufs + 2 * d->layerCount;
-    w.up = w.tensorBufs + 3 * d->layerCount;
-    w.down = w.tensorBufs + 4 * d->layerCount;
+    w.proj = w.tensorBufs + 0 * totalLayers;
+    w.out = w.tensorBufs + 1 * totalLayers;
+    w.gate = w.tensorBufs + 2 * totalLayers;
+    w.up = w.tensorBufs + 3 * totalLayers;
+    w.down = w.tensorBufs + 4 * totalLayers;
 
     if (d->arch == ARCH_QWEN4) {
-        w.hcAttn = (hyper_conn*)calloc((size_t)d->layerCount, sizeof(hyper_conn));
-        w.hcFfn = (hyper_conn*)calloc((size_t)d->layerCount, sizeof(hyper_conn));
-        w.indexerQ = (tensor*)calloc((size_t)d->layerCount, sizeof(tensor));
-        w.indexerK = (tensor*)calloc((size_t)d->layerCount, sizeof(tensor));
-        w.indexerQNorm = (buffer*)calloc((size_t)d->layerCount, sizeof(buffer));
-        w.indexerKNorm = (buffer*)calloc((size_t)d->layerCount, sizeof(buffer));
-        w.pleKey = (tensor*)calloc((size_t)d->layerCount, sizeof(tensor));
-        w.pleValue = (tensor*)calloc((size_t)d->layerCount, sizeof(tensor));
-        w.pleConv = (buffer*)calloc((size_t)d->layerCount, sizeof(buffer));
-        w.pleNormKey = (buffer*)calloc((size_t)d->layerCount, sizeof(buffer));
-        w.pleNormQuery = (buffer*)calloc((size_t)d->layerCount, sizeof(buffer));
-        w.pleNormConv = (buffer*)calloc((size_t)d->layerCount, sizeof(buffer));
+        w.hcAttn = (hyper_conn*)calloc((size_t)totalLayers, sizeof(hyper_conn));
+        w.hcFfn = (hyper_conn*)calloc((size_t)totalLayers, sizeof(hyper_conn));
+        w.indexerQ = (tensor*)calloc((size_t)totalLayers, sizeof(tensor));
+        w.indexerK = (tensor*)calloc((size_t)totalLayers, sizeof(tensor));
+        w.indexerQNorm = (buffer*)calloc((size_t)totalLayers, sizeof(buffer));
+        w.indexerKNorm = (buffer*)calloc((size_t)totalLayers, sizeof(buffer));
+        w.pleKey = (tensor*)calloc((size_t)totalLayers, sizeof(tensor));
+        w.pleValue = (tensor*)calloc((size_t)totalLayers, sizeof(tensor));
+        w.pleConv = (buffer*)calloc((size_t)totalLayers, sizeof(buffer));
+        w.pleNormKey = (buffer*)calloc((size_t)totalLayers, sizeof(buffer));
+        w.pleNormQuery = (buffer*)calloc((size_t)totalLayers, sizeof(buffer));
+        w.pleNormConv = (buffer*)calloc((size_t)totalLayers, sizeof(buffer));
         if (w.hcAttn == NULL || w.hcFfn == NULL || w.indexerQ == NULL || w.indexerK == NULL ||
             w.indexerQNorm == NULL || w.indexerKNorm == NULL || w.pleKey == NULL || w.pleValue == NULL ||
             w.pleConv == NULL || w.pleNormKey == NULL || w.pleNormQuery == NULL || w.pleNormConv == NULL) {
@@ -2180,22 +2775,23 @@ model_weights createWeights(session s, const model_config* spec, const char* wei
     }
 
     int isMoe = 0;
-    for (int L = 0; L < d->layerCount; L++) {
+    for (int L = 0; L < totalLayers; L++) {
+        if (L >= d->layerCount && !spec->mtpEnabled) break;
         if (spec->layers[L].ffn.type == FFN_MOE) {
             isMoe = 1;
             break;
         }
     }
     if (isMoe) {
-        w.poolBufs = (expert_pool*)calloc((size_t)d->layerCount * 2, sizeof(expert_pool));
-        w.router = (buffer*)calloc((size_t)d->layerCount, sizeof(buffer));
-        w.sharedGate = (buffer*)calloc((size_t)d->layerCount, sizeof(buffer));
+        w.poolBufs = (expert_pool*)calloc((size_t)totalLayers * 2, sizeof(expert_pool));
+        w.router = (buffer*)calloc((size_t)totalLayers, sizeof(buffer));
+        w.sharedGate = (buffer*)calloc((size_t)totalLayers, sizeof(buffer));
         if (w.poolBufs == NULL || w.router == NULL || w.sharedGate == NULL) {
             bufferAllocFail("out of host memory: expert pool table");
             return w;
         }
-        w.guPool = w.poolBufs + 0 * d->layerCount;
-        w.dnPool = w.poolBufs + 1 * d->layerCount;
+        w.guPool = w.poolBufs + 0 * totalLayers;
+        w.dnPool = w.poolBufs + 1 * totalLayers;
     }
 
     const char* embedCands[2];
@@ -2583,6 +3179,8 @@ model_weights createWeights(session s, const model_config* spec, const char* wei
         free(umat);
     }
 
+    if (spec->mtpEnabled) loadMtpLayer(s, (model_config*)spec, &w);
+
     shardSourceClose();
     cacheClear();
 
@@ -2652,6 +3250,14 @@ void destroyWeights(session s, model_weights* w) {
         free(w->poolBufs);
         free(w->router);
         free(w->sharedGate);
+    }
+    if (w->mtpEhProj.data.buffer != VK_NULL_HANDLE) {
+        destroyTensor(s, &w->mtpEhProj);
+        destroyBuffer(s.dev.device, w->mtpEnorm);
+        destroyBuffer(s.dev.device, w->mtpHnorm);
+        destroyBuffer(s.dev.device, w->mtpHead.norm);
+        destroyTensor(s, &w->mtpHead.downInject);
+        destroyTensor(s, &w->mtpHead.up);
     }
     if (w->hcAttn != NULL) {
         for (int L = 0; L < w->layerCount; L++) {

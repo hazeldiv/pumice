@@ -533,6 +533,90 @@ static void loadPumiceConfig(model_config* cfg, const char* pumicePath, int maxC
     pumice_close(&h);
 }
 
+int model_total_layers(const model_config* cfg) {
+    if (cfg == NULL) return 0;
+    return cfg->dims.layerCount + (cfg->mtpEnabled ? cfg->dims.mtpLayerCount : 0);
+}
+
+int loadMtpConfig(model_config* cfg, const char* mtpPath, int mtpQuant, int exportMtp, const char* exportDir, char* err, size_t errCap) {
+    if (cfg == NULL || mtpPath == NULL || mtpPath[0] == '\0') return 0;
+    if (cfg->dims.arch != ARCH_QWEN4 || cfg->dims.layerCount < 1 || cfg->dims.layerCount >= MODEL_MAX_LAYERS) {
+        snprintf(err, errCap, "MTP requires qwen4 and free layer capacity");
+        return -1;
+    }
+    FILE* probe = fopen(mtpPath, "rb");
+    if (probe == NULL) {
+        snprintf(err, errCap, "MTP file not found: %s", mtpPath);
+        return -1;
+    }
+    fclose(probe);
+    QuantType q = (QuantType)mtpQuant;
+    if (q != QUANT_FP16 && !quant_is_block(q)) q = QUANT_Q4_32;
+    int isPumice = pumice_path_is_file(mtpPath);
+    if (isPumice) {
+        pumice h;
+        if (pumice_open(&h, mtpPath) != 0) {
+            snprintf(err, errCap, "cannot open MTP pumice");
+            return -1;
+        }
+        if (pumice_meta_int(&h, "pumice.has_mtp", 0) == 0) {
+            pumice_close(&h);
+            snprintf(err, errCap, "pumice is not an MTP sidecar");
+            return -1;
+        }
+        uint64_t fp = pumice_fingerprint(cfg);
+        uint64_t want = (uint64_t)pumice_meta_int(&h, "pumice.target_fingerprint", 0);
+        if (want != 0 && want != fp) {
+            pumice_close(&h);
+            snprintf(err, errCap, "MTP sidecar does not match target model");
+            return -1;
+        }
+        int baked = (int)pumice_meta_int(&h, "pumice.mtp_quant", (int)q);
+        if (baked == QUANT_FP16 || quant_is_block((QuantType)baked)) q = (QuantType)baked;
+        pumice_close(&h);
+    } else if (gguf_path_is_file(mtpPath)) {
+        gguf g;
+        if (gguf_open(&g, mtpPath, NULL, 0) != 0) {
+            snprintf(err, errCap, "cannot open MTP gguf");
+            return -1;
+        }
+        if (strcmp(gguf_arch(&g), "qwen4exp") != 0 || gguf_find(&g, "blk.40.nextn.hc_head_norm.weight") == NULL) {
+            gguf_close(&g);
+            snprintf(err, errCap, "gguf is not a qwen4 MTP sidecar");
+            return -1;
+        }
+        gguf_close(&g);
+    } else {
+        snprintf(err, errCap, "unsupported MTP file format");
+        return -1;
+    }
+
+    cfg->mtpEnabled = 1;
+    cfg->mtpQ = q;
+    cfg->dims.hasMtp = 1;
+    cfg->dims.mtpLayerCount = 1;
+    snprintf(cfg->mtpPath, sizeof(cfg->mtpPath), "%s", mtpPath);
+    int L = cfg->dims.layerCount;
+    cfg->layers[L].attn.type = ATTENTION_SPARSE;
+    cfg->layers[L].attn.q = q;
+    cfg->layers[L].ffn.type = FFN_MOE;
+    cfg->layers[L].ffn.q = q;
+    cfg->layers[L].hasPle = 0;
+    cfg->mtpExport = exportMtp && !isPumice;
+    if (cfg->mtpExport) {
+        char dir[512];
+        if (exportDir != NULL && exportDir[0] != '\0') {
+            snprintf(dir, sizeof(dir), "%s", exportDir);
+        } else {
+            pumice_dir_of(mtpPath, dir, sizeof(dir));
+            if (dir[0] == '\0') snprintf(dir, sizeof(dir), ".");
+        }
+        const char* qn = q == QUANT_FP16 ? "fp16" : quant_is_q8(q) ? "q8" : "q4";
+        snprintf(cfg->mtpExportPath, sizeof(cfg->mtpExportPath), "%s/mtp-%s-%s.pumice", dir, cfg->name, qn);
+    }
+    return 0;
+}
+
 int loadModelConfig(model_config* cfg, const char* modelDir, const char* quantConfigPath, int maxCtxOverride, int pruned, char* err, size_t errCap) {
     if (pumice_path_is_file(modelDir)) {
         loadPumiceConfig(cfg, modelDir, maxCtxOverride);

@@ -1,0 +1,189 @@
+#version 450
+#define TS 1024
+#define MAX_PENALTY 1024
+#define PEN_WORDS 8192
+#define BISECT 28
+
+layout(local_size_x = TS, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint V;
+    uint logitsRow;
+    uint probsRow;
+    uint tentCount;
+} p;
+
+layout(set = 0, binding = 0) readonly restrict buffer Logits { float logits[]; };
+layout(set = 0, binding = 1) buffer Probs { float probs[]; };
+layout(set = 0, binding = 2) readonly restrict buffer SamplerParams {
+    float temperature;
+    float repPenalty;
+    uint penaltyLength;
+    uint topK;
+    float topP;
+    float minP;
+    float presencePenalty;
+} sp;
+layout(set = 0, binding = 3) readonly restrict buffer History { uint history[]; };
+layout(set = 0, binding = 4) readonly restrict buffer TokenIds { uint tokenIds[]; };
+
+shared float redF[TS];
+shared uint redU[TS];
+shared uint penBits[PEN_WORDS];
+
+float sumAll(float v, uint tid) {
+    barrier();
+    redF[tid] = v;
+    barrier();
+    for (uint s = TS / 2u; s > 0u; s >>= 1u) {
+        if (tid < s) redF[tid] += redF[tid + s];
+        barrier();
+    }
+    return redF[0];
+}
+
+float maxAll(float v, uint tid) {
+    barrier();
+    redF[tid] = v;
+    barrier();
+    for (uint s = TS / 2u; s > 0u; s >>= 1u) {
+        if (tid < s) redF[tid] = max(redF[tid], redF[tid + s]);
+        barrier();
+    }
+    return redF[0];
+}
+
+float minAll(float v, uint tid) {
+    barrier();
+    redF[tid] = v;
+    barrier();
+    for (uint s = TS / 2u; s > 0u; s >>= 1u) {
+        if (tid < s) redF[tid] = min(redF[tid], redF[tid + s]);
+        barrier();
+    }
+    return redF[0];
+}
+
+uint countAll(uint v, uint tid) {
+    barrier();
+    redU[tid] = v;
+    barrier();
+    for (uint s = TS / 2u; s > 0u; s >>= 1u) {
+        if (tid < s) redU[tid] += redU[tid + s];
+        barrier();
+    }
+    return redU[0];
+}
+
+uint lBase;
+uint lCnt;
+uint lOut;
+
+float massAbove(float thr, float gmax) {
+    float s = 0.0;
+    for (uint k = 0u; k < lCnt; k++) {
+        float a = probs[lOut + k];
+        if (a >= thr) s += exp(a - gmax);
+    }
+    return s;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint V = p.V;
+    uint base = tid * (V / TS + 1u);
+    uint cnt = 0u;
+    if (base < V) cnt = min(V - base, V / TS + 1u);
+    lBase = base;
+    lCnt = cnt;
+    lOut = p.probsRow * V + base;
+    uint logBase = p.logitsRow * V + base;
+
+    uint penLen = sp.penaltyLength;
+    if (penLen > MAX_PENALTY) penLen = MAX_PENALTY;
+    float rep = sp.repPenalty;
+    float invT = 1.0 / sp.temperature;
+    float pres = sp.presencePenalty * invT;
+    bool doPen = (penLen > 0u) && (rep != 1.0 || pres != 0.0);
+
+    if (doPen) {
+        for (uint i = tid; i < PEN_WORDS; i += TS) penBits[i] = 0u;
+        barrier();
+        for (uint i = tid; i < penLen; i += TS) {
+            uint id = history[i];
+            if (id < PEN_WORDS * 32u) atomicOr(penBits[id >> 5u], 1u << (id & 31u));
+        }
+        for (uint i = tid; i < p.tentCount; i += TS) {
+            uint id = tokenIds[1u + i];
+            if (id < PEN_WORDS * 32u) atomicOr(penBits[id >> 5u], 1u << (id & 31u));
+        }
+        barrier();
+    }
+
+    float lmax = -3.4e38f;
+    float lmin = 3.4e38f;
+    for (uint k = 0u; k < cnt; k++) {
+        uint j = base + k;
+        float a = logits[logBase + k] * invT;
+        if (doPen && ((penBits[j >> 5u] >> (j & 31u)) & 1u) != 0u) {
+            if (rep != 1.0) a = (a > 0.0) ? (a / rep) : (a * rep);
+            a -= pres;
+        }
+        probs[lOut + k] = a;
+        lmax = max(lmax, a);
+        lmin = min(lmin, a);
+    }
+    float gMax = maxAll(lmax, tid);
+    float gMin = minAll(lmin, tid);
+
+    float zlocal = 0.0;
+    for (uint k = 0u; k < cnt; k++) zlocal += exp(probs[lOut + k] - gMax);
+    float Zall = sumAll(zlocal, tid);
+
+    uint topK = sp.topK;
+    if (topK > V) topK = V;
+    float thr = gMin;
+    float Zref = Zall;
+
+    if (topK > 0u) {
+        float lo = gMin;
+        float hi = gMax;
+        for (uint it = 0u; it < BISECT; it++) {
+            float mid = 0.5 * (lo + hi);
+            uint c = 0u;
+            for (uint k = 0u; k < cnt; k++) if (probs[lOut + k] >= mid) c++;
+            uint total = countAll(c, tid);
+            if (total >= topK) lo = mid; else hi = mid;
+        }
+        thr = lo;
+        float m = massAbove(thr, gMax);
+        Zref = sumAll(m, tid);
+    }
+
+    float topP = sp.topP;
+    if (topP < 1.0 && topP > 0.0) {
+        float target = topP * Zref;
+        float lo = gMin;
+        float hi = gMax;
+        for (uint it = 0u; it < BISECT; it++) {
+            float mid = 0.5 * (lo + hi);
+            float m = massAbove(mid, gMax);
+            float total = sumAll(m, tid);
+            if (total >= target) lo = mid; else hi = mid;
+        }
+        if (lo > thr) thr = lo;
+    }
+
+    if (sp.minP > 0.0) {
+        float mp = gMax + log(sp.minP);
+        if (mp > thr) thr = mp;
+    }
+
+    float zk = massAbove(thr, gMax);
+    float Zkept = sumAll(zk, tid);
+    if (!(Zkept > 0.0)) Zkept = 1.0;
+    for (uint k = 0u; k < cnt; k++) {
+        float a = probs[lOut + k];
+        probs[lOut + k] = (a >= thr) ? exp(a - gMax) / Zkept : 0.0;
+    }
+}

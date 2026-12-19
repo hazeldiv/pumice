@@ -1,0 +1,42 @@
+#version 450
+#define TS 256
+
+layout(local_size_x = TS, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint V; uint outBase; } p;
+
+layout(set = 0, binding = 0) readonly restrict buffer Logits { float logits[]; };
+layout(set = 0, binding = 1) writeonly restrict buffer Out { uint outv[]; };
+
+shared float redV[TS];
+shared uint redI[TS];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x;
+    uint base = row * p.V;
+    float best = uintBitsToFloat(0xFF800000u);
+    uint bestI = 0u;
+    for (uint j = tid; j < p.V; j += TS) {
+        float v = logits[base + j];
+        if (v > best || (v == best && j < bestI)) {
+            best = v;
+            bestI = j;
+        }
+    }
+    redV[tid] = best;
+    redI[tid] = bestI;
+    barrier();
+    for (uint s = TS / 2u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            float ov = redV[tid + s];
+            uint oi = redI[tid + s];
+            if (ov > redV[tid] || (ov == redV[tid] && oi < redI[tid])) {
+                redV[tid] = ov;
+                redI[tid] = oi;
+            }
+        }
+        barrier();
+    }
+    if (tid == 0u) outv[p.outBase + row] = redI[0];
+}

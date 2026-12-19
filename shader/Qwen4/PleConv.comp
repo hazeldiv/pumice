@@ -2,7 +2,7 @@
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-layout(push_constant) uniform Params { uint M; uint resN; uint kernel; uint dilation; } p;
+layout(push_constant) uniform Params { uint M; uint resN; uint kernel; uint dilation; uint realM; } p;
 
 layout(set = 0, binding = 0) readonly buffer Gn { float gn[]; };
 layout(set = 0, binding = 1) readonly buffer Gated { float gated[]; };
@@ -16,7 +16,8 @@ void main() {
     int histLen = int((p.kernel - 1u) * p.dilation);
     float h[16];
     for (int j = 0; j < histLen; j++) h[j] = hist[j * p.resN + e];
-    for (uint m = 0u; m < p.M; m++) {
+    uint steps = min(p.M, p.realM);
+    for (uint m = 0u; m < steps; m++) {
         float cur = gn[m * p.resN + e];
         float conv = 0.0;
         for (uint t = 0u; t < p.kernel; t++) {

@@ -8,15 +8,16 @@
 
 layout(local_size_x = TS, local_size_y = 1, local_size_z = 1) in;
 
-layout(push_constant) uniform Params { uint N; uint K; uint slots; uint chunks; } dims;
+layout(push_constant) uniform Params { uint N; uint K; uint slots; uint chunks; uint hitBase; } dims;
 
 layout(set = 0, binding = 0) readonly restrict buffer Logits { float logits[]; };
 layout(set = 0, binding = 1) readonly restrict buffer Act { vec4 x[]; };
 layout(set = 0, binding = 2) readonly restrict buffer SharedGateW { uvec4 sgw[]; };
-layout(set = 0, binding = 3) writeonly restrict buffer Ids { uint ids[]; };
+layout(set = 0, binding = 3) restrict buffer Ids { uint ids[]; };
 layout(set = 0, binding = 4) writeonly restrict buffer Weights { float weights[]; };
 layout(set = 0, binding = 5) writeonly restrict buffer SharedW { float sharedW[]; };
 layout(set = 0, binding = 6) writeonly restrict buffer Xn { vec4 xn[]; };
+layout(set = 0, binding = 7) restrict buffer Hits { uint hits[]; };
 
 shared float probs[256];
 shared float sgPart[256];
@@ -101,6 +102,10 @@ void main() {
     if (e == 0) {
         float selSum = 0.0;
         for (uint s = 0; s < TOPK; s++) selSum += selV[s];
-        for (uint s = 0; s < TOPK; s++) weights[s] = selV[s] / selSum;
+        for (uint s = 0; s < TOPK; s++) {
+            weights[s] = selV[s] / selSum;
+            atomicAdd(hits[dims.hitBase + ids[s]], 1u);
+        }
+        atomicAdd(hits[dims.hitBase + dims.N], 1u);
     }
 }

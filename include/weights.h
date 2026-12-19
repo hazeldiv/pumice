@@ -1,6 +1,7 @@
 #ifndef weights_h
 #define weights_h
 
+#include <stdint.h>
 #include "session.h"
 #include "buffer.h"
 #include "data.h"
@@ -23,6 +24,12 @@ typedef struct expert_pool {
     int vramExperts;
     int ramBase;
     int expertCount;
+    int rows;
+    int cols;
+    QuantType q;
+    int64_t dataStride;
+    int64_t scaleStride;
+    int ramExperts;
 } expert_pool;
 
 typedef struct hyper_conn {
@@ -84,6 +91,10 @@ typedef struct model_weights {
     buffer* layerBufs;
     tensor* tensorBufs;
     expert_pool* poolBufs;
+    tensor mtpEhProj;
+    buffer mtpEnorm;
+    buffer mtpHnorm;
+    hyper_conn mtpHead;
     int vocab;
     int layerCount;
 } model_weights;

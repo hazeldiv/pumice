@@ -6,7 +6,7 @@ import { EngineManager, createRunHandle } from "./engine";
 import { buildLoadOptions, resolveInput } from "./load";
 import { lastScanDir, scanDirectory, scannedModels } from "./models";
 import { addonPath, distDir, quantTmp } from "./paths";
-import { probeModel } from "./probe";
+import { probeModel, probeMtpInfo } from "./probe";
 import { createV1Router } from "./v1";
 import type { ChatMessage, Sampling } from "./types";
 
@@ -69,6 +69,15 @@ app.post("/api/probe", (req, res) => {
     return;
   }
   res.json(probeModel(target));
+});
+
+app.post("/api/probe-mtp", (req, res) => {
+  const target = resolveInput(String(req.body?.path ?? "").trim());
+  if (!target) {
+    res.status(400).json({ error: "path is required" });
+    return;
+  }
+  res.json(probeMtpInfo(target));
 });
 
 app.post("/api/load", async (req, res) => {
@@ -190,18 +199,21 @@ app.post("/api/score/stop", (_req, res) => {
 
 app.post("/api/chat", async (req, res) => {
   const body = req.body ?? {};
+  const sp = body.sampling ?? body;
   const messages: ChatMessage[] = Array.isArray(body.messages)
     ? body.messages.filter((m: any) => m && (m.role === "user" || m.role === "assistant"))
     : [];
   const sampling: Sampling = {
-    temperature: Number(body.temperature ?? 0),
-    repPenalty: Number(body.repPenalty ?? 1),
-    penaltyLength: Number(body.penaltyLength ?? 0),
-    topK: Number(body.topK ?? 0),
-    topP: Number(body.topP ?? 1),
-    minP: Number(body.minP ?? 0),
-    presencePenalty: Number(body.presencePenalty ?? 0),
-    seed: Number(body.seed ?? 0),
+    temperature: Number(sp.temperature ?? 0),
+    repPenalty: Number(sp.repPenalty ?? 1),
+    penaltyLength: Number(sp.penaltyLength ?? 0),
+    topK: Number(sp.topK ?? 0),
+    topP: Number(sp.topP ?? 1),
+    minP: Number(sp.minP ?? 0),
+    presencePenalty: Number(sp.presencePenalty ?? 0),
+    seed: Number(sp.seed ?? 0),
+    mtp: Boolean(sp.mtp ?? false),
+    mtpK: Math.max(1, Math.min(8, Math.floor(Number(sp.mtpK ?? 3)))),
   };
   const maxNew = Number(body.maxNew ?? 1024);
 

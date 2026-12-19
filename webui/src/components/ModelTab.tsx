@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { QUANTS, type LayerRow, type ProbeInfo, type Quant } from "../../server/types";
+import { QUANTS, type LayerRow, type MtpProbeInfo, type ProbeInfo, type Quant } from "../../server/types";
 import type { ModelEntry } from "../api";
 import { NumberInput } from "./NumberInput";
 import { QuantEditor } from "./QuantEditor";
@@ -19,11 +19,17 @@ export interface ModelForm {
   prune: boolean;
   exportModel: boolean;
   exportDir: string;
+  mtpEnabled: boolean;
+  mtpPath: string;
+  mtpQuant: Quant;
+  mtpExport: boolean;
+  mtpExportDir: string;
 }
 
 interface Props {
   models: ModelEntry[];
   info: ProbeInfo | null;
+  mtpInfo: MtpProbeInfo | null;
   layers: LayerRow[];
   form: ModelForm;
   status: string;
@@ -40,9 +46,10 @@ interface Props {
 }
 
 export function ModelTab(props: Props) {
-  const { models, info, layers, form, status, loading, loaded } = props;
+  const { models, info, mtpInfo, layers, form, status, loading, loaded } = props;
   const [quantOpen, setQuantOpen] = useState(false);
   const locked = info?.kind === "pumice";
+  const mtpLocked = Boolean(mtpInfo?.ok && mtpInfo.baked);
   const tied = Boolean(info?.tied);
   const isMoe = (info?.experts ?? 0) > 0;
 
@@ -79,6 +86,50 @@ export function ModelTab(props: Props) {
       <details className="accordion" open={quantOpen} onToggle={(e) => setQuantOpen((e.target as HTMLDetailsElement).open)}>
         <summary>Quantization</summary>
         <QuantEditor layers={layers} locked={locked} onChange={props.onLayers} />
+      </details>
+
+      <details className="accordion">
+        <summary>MTP</summary>
+        <div className="grid">
+          <label className="check">
+            <input type="checkbox" checked={form.mtpEnabled}
+              onChange={(e) => props.onForm({ mtpEnabled: e.target.checked })} />
+            Enable MTP
+          </label>
+          <label className="field">
+            MTP GGUF / PUMICE
+            <input type="text" value={form.mtpPath} placeholder="model/mtp-*.gguf or exported/mtp-*.pumice"
+              onChange={(e) => props.onForm({ mtpPath: e.target.value })} />
+          </label>
+          <label className="field">
+            MTP quant
+            <select value={form.mtpQuant} disabled={mtpLocked}
+              onChange={(e) => props.onForm({ mtpQuant: e.target.value as Quant })}>
+              {QUANTS.map((q) => <option key={q} value={q}>{q.toUpperCase()}</option>)}
+            </select>
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={form.mtpExport && !mtpLocked}
+              disabled={!form.mtpEnabled || mtpLocked}
+              onChange={(e) => props.onForm({ mtpExport: e.target.checked })} />
+            Export MTP PUMICE
+          </label>
+          <label className="field">
+            MTP export dir
+            <input type="text" value={form.mtpExportDir} placeholder={form.exportDir || "exported"}
+              onChange={(e) => props.onForm({ mtpExportDir: e.target.value })} />
+          </label>
+          {form.mtpPath.trim() && mtpInfo && !mtpInfo.ok && (
+            <div className="note error">{mtpInfo.errors.join("; ") || "invalid MTP sidecar"}</div>
+          )}
+          {mtpInfo?.ok && (
+            <div className="note ok">
+              {mtpInfo.kind === "pumice"
+                ? `PUMICE MTP sidecar, quant ${mtpInfo.quant.toUpperCase()} (baked)`
+                : "GGUF MTP sidecar"}
+            </div>
+          )}
+        </div>
       </details>
 
       <div className="grid">

@@ -3,7 +3,7 @@
 
 #include "data.h"
 
-#define MODEL_MAX_LAYERS 64
+#define MODEL_MAX_LAYERS 72
 #define MODEL_EOS 81896
 #define MODEL_MAX_OPS 4096
 #define MAX_PENALTY_LEN 1024
@@ -11,6 +11,8 @@
 #define ATT_CHUNK_TOKENS 256
 #define ACT_QUANT_BLOCK 64
 #define MODEL_MAX_PLE_HEADS 32
+#define MTP_MAX_DRAFTS 8
+#define MTP_MAX_GROUP_TOKENS 16
 
 typedef enum {
     ARCH_QWEN35,
@@ -107,6 +109,8 @@ typedef struct model_dims {
     int indexerHeadDim;
     int indexerBudget;
     int indexerCompressRatio;
+    int hasMtp;
+    int mtpLayerCount;
 } model_dims;
 
 typedef struct model_config {
@@ -120,10 +124,17 @@ typedef struct model_config {
     QuantType engramQ;
     int expertsVram;
     int pruned;
+    int mtpEnabled;
+    int mtpExport;
+    QuantType mtpQ;
+    char mtpPath[512];
+    char mtpExportPath[512];
 } model_config;
 
 int loadModelConfig(model_config* cfg, const char* modelDir, const char* quantConfigPath, int maxCtxOverride, int pruned, char* err, size_t errCap);
+int loadMtpConfig(model_config* cfg, const char* mtpPath, int mtpQuant, int exportMtp, const char* exportDir, char* err, size_t errCap);
 int parseEos(model_dims* d, const char* modelDir, int pruned);
 const char* model_shader(const char* base, QuantType q);
+int model_total_layers(const model_config* cfg);
 
 #endif

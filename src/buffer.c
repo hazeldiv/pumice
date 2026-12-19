@@ -6,17 +6,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-static uint32_t findMemoryType(VkPhysicalDevice physicalDevice, VkMemoryRequirements memReqs, VkMemoryPropertyFlags properties) {
-    VkPhysicalDeviceMemoryProperties memProperties;
-    vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memProperties);
-    for (uint32_t i = 0; i < memProperties.memoryTypeCount; i++) {
-        if ((memReqs.memoryTypeBits & (1 << i)) && (memProperties.memoryTypes[i].propertyFlags & properties) == properties) {
-            return i;
-        }
-    }
-    return UINT32_MAX;
-}
-
 static int allocateFromAnyType(VkDevice device, VkPhysicalDevice physicalDevice, VkBuffer buffer, VkMemoryRequirements memReqs, VkMemoryPropertyFlags properties, VkDeviceMemory* memory, int* usedType) {
     VkPhysicalDeviceMemoryProperties memProperties;
     vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memProperties);
@@ -146,7 +135,7 @@ buffer createBufferNamed(VkDevice device, VkPhysicalDevice physicalDevice, void*
     VkBufferCreateInfo bufferInfo = {0};
     bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bufferInfo.size = size;
-    bufferInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bufferInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     if (vkCreateBuffer(device, &bufferInfo, NULL, &buf.buffer) != VK_SUCCESS) {
         bufferAllocFail("out of GPU memory: vkCreateBuffer failed");
@@ -350,4 +339,149 @@ void readBuffer(VkDevice device, VkPhysicalDevice physicalDevice, VkQueue queue,
         vkDestroyBuffer(device, staging, NULL);
         vkFreeMemory(device, stagingMem, NULL);
     }
+}
+
+static VkCommandBuffer beginTransfer(VkDevice device, VkCommandPool* pool) {
+    VkCommandPoolCreateInfo poolInfo = {0};
+    poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    poolInfo.queueFamilyIndex = 0;
+    vkCreateCommandPool(device, &poolInfo, NULL, pool);
+    VkCommandBufferAllocateInfo ai = {0};
+    ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    ai.commandPool = *pool;
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ai.commandBufferCount = 1;
+    VkCommandBuffer cmd;
+    vkAllocateCommandBuffers(device, &ai, &cmd);
+    VkCommandBufferBeginInfo bi = {0};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &bi);
+    return cmd;
+}
+
+static void endTransfer(VkDevice device, VkQueue queue, VkCommandPool pool, VkCommandBuffer cmd) {
+    vkEndCommandBuffer(cmd);
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+    vkQueueWaitIdle(queue);
+    vkDestroyCommandPool(device, pool, NULL);
+}
+
+static VkBuffer makeTempBuffer(VkDevice device, VkPhysicalDevice physicalDevice, int64_t size, VkDeviceMemory* mem, VkMemoryRequirements* reqs) {
+    VkBufferCreateInfo bi = {0};
+    bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bi.size = (VkDeviceSize)size;
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer buf = VK_NULL_HANDLE;
+    if (vkCreateBuffer(device, &bi, NULL, &buf) != VK_SUCCESS) return VK_NULL_HANDLE;
+    vkGetBufferMemoryRequirements(device, buf, reqs);
+    VkMemoryAllocateInfo ai = {0};
+    VkPhysicalDeviceMemoryProperties props;
+    vkGetPhysicalDeviceMemoryProperties(physicalDevice, &props);
+    uint32_t type = UINT32_MAX;
+    VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    for (uint32_t i = 0; i < props.memoryTypeCount; i++) {
+        if ((reqs->memoryTypeBits & (1u << i)) && (props.memoryTypes[i].propertyFlags & want) == want) {
+            type = i;
+            break;
+        }
+    }
+    if (type == UINT32_MAX) {
+        vkDestroyBuffer(device, buf, NULL);
+        return VK_NULL_HANDLE;
+    }
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = reqs->size;
+    ai.memoryTypeIndex = type;
+    if (vkAllocateMemory(device, &ai, NULL, mem) != VK_SUCCESS) {
+        vkDestroyBuffer(device, buf, NULL);
+        return VK_NULL_HANDLE;
+    }
+    vkBindBufferMemory(device, buf, *mem, 0);
+    return buf;
+}
+
+void bufferCopyRanges(VkDevice device, VkQueue queue, const buffer_copy_range* ranges, int count) {
+    int valid = 0;
+    for (int i = 0; i < count; i++) {
+        if (ranges[i].size > 0 && ranges[i].src != NULL && ranges[i].dst != NULL &&
+            ranges[i].src->buffer != VK_NULL_HANDLE && ranges[i].dst->buffer != VK_NULL_HANDLE) valid++;
+    }
+    if (valid == 0) return;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = beginTransfer(device, &pool);
+    for (int i = 0; i < count; i++) {
+        if (ranges[i].size <= 0 || ranges[i].src == NULL || ranges[i].dst == NULL ||
+            ranges[i].src->buffer == VK_NULL_HANDLE || ranges[i].dst->buffer == VK_NULL_HANDLE) continue;
+        VkBufferCopy region = {0};
+        region.srcOffset = (VkDeviceSize)ranges[i].srcOffset;
+        region.dstOffset = (VkDeviceSize)ranges[i].dstOffset;
+        region.size = (VkDeviceSize)ranges[i].size;
+        vkCmdCopyBuffer(cmd, ranges[i].src->buffer, ranges[i].dst->buffer, 1, &region);
+    }
+    endTransfer(device, queue, pool, cmd);
+}
+
+int bufferSwapRangesBatch(VkDevice device, VkPhysicalDevice physicalDevice, VkQueue queue, const buffer_swap_range* swaps, int count) {
+    int64_t total = 0;
+    int valid = 0;
+    for (int i = 0; i < count; i++) {
+        if (swaps[i].size <= 0 || swaps[i].a == NULL || swaps[i].b == NULL ||
+            swaps[i].a->buffer == VK_NULL_HANDLE || swaps[i].b->buffer == VK_NULL_HANDLE) continue;
+        total += swaps[i].size;
+        valid++;
+    }
+    if (valid == 0) return 1;
+    VkMemoryRequirements reqs;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkBuffer tmp = makeTempBuffer(device, physicalDevice, total, &mem, &reqs);
+    if (tmp == VK_NULL_HANDLE) return 0;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = beginTransfer(device, &pool);
+    int64_t tmpOff = 0;
+    for (int i = 0; i < count; i++) {
+        if (swaps[i].size <= 0 || swaps[i].a == NULL || swaps[i].b == NULL ||
+            swaps[i].a->buffer == VK_NULL_HANDLE || swaps[i].b->buffer == VK_NULL_HANDLE) continue;
+        VkBufferCopy region = {0};
+        region.srcOffset = (VkDeviceSize)swaps[i].aOffset;
+        region.dstOffset = (VkDeviceSize)tmpOff;
+        region.size = (VkDeviceSize)swaps[i].size;
+        vkCmdCopyBuffer(cmd, swaps[i].a->buffer, tmp, 1, &region);
+        tmpOff += swaps[i].size;
+    }
+    VkMemoryBarrier mb = {0};
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    for (int i = 0; i < count; i++) {
+        if (swaps[i].size <= 0 || swaps[i].a == NULL || swaps[i].b == NULL ||
+            swaps[i].a->buffer == VK_NULL_HANDLE || swaps[i].b->buffer == VK_NULL_HANDLE) continue;
+        VkBufferCopy region = {0};
+        region.srcOffset = (VkDeviceSize)swaps[i].bOffset;
+        region.dstOffset = (VkDeviceSize)swaps[i].aOffset;
+        region.size = (VkDeviceSize)swaps[i].size;
+        vkCmdCopyBuffer(cmd, swaps[i].b->buffer, swaps[i].a->buffer, 1, &region);
+    }
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    tmpOff = 0;
+    for (int i = 0; i < count; i++) {
+        if (swaps[i].size <= 0 || swaps[i].a == NULL || swaps[i].b == NULL ||
+            swaps[i].a->buffer == VK_NULL_HANDLE || swaps[i].b->buffer == VK_NULL_HANDLE) continue;
+        VkBufferCopy region = {0};
+        region.srcOffset = (VkDeviceSize)tmpOff;
+        region.dstOffset = (VkDeviceSize)swaps[i].bOffset;
+        region.size = (VkDeviceSize)swaps[i].size;
+        vkCmdCopyBuffer(cmd, tmp, swaps[i].b->buffer, 1, &region);
+        tmpOff += swaps[i].size;
+    }
+    endTransfer(device, queue, pool, cmd);
+    vkDestroyBuffer(device, tmp, NULL);
+    vkFreeMemory(device, mem, NULL);
+    return 1;
 }

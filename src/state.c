@@ -13,26 +13,28 @@ static buffer createZeroed(session s, int64_t size, const char* name) {
 model_state createState(session s, const model_config* spec, int maxM, int vocab, int verbose) {
     model_state st = {0};
     const model_dims* d = &spec->dims;
+    int totalLayers = d->layerCount + (spec->mtpEnabled ? d->mtpLayerCount : 0);
+    int maxExperts = d->experts;
     st.maxM = maxM;
-    st.layerCount = d->layerCount;
+    st.layerCount = totalLayers;
     int maxCtx = d->maxCtx;
     int mn = maxM * d->K;
 
-    st.layerBufs = (buffer*)calloc((size_t)d->layerCount * 10, sizeof(buffer));
+    st.layerBufs = (buffer*)calloc((size_t)totalLayers * 10, sizeof(buffer));
     if (st.layerBufs == NULL) {
         bufferAllocFail("out of host memory: state buffer table");
         return st;
     }
-    st.kCache = st.layerBufs + 0 * d->layerCount;
-    st.vCache = st.layerBufs + 1 * d->layerCount;
-    st.kScale = st.layerBufs + 2 * d->layerCount;
-    st.kZero = st.layerBufs + 3 * d->layerCount;
-    st.vScale = st.layerBufs + 4 * d->layerCount;
-    st.vZero = st.layerBufs + 5 * d->layerCount;
-    st.stateS = st.layerBufs + 6 * d->layerCount;
-    st.convHist = st.layerBufs + 7 * d->layerCount;
-    st.idxKRaw = st.layerBufs + 8 * d->layerCount;
-    st.idxKCache = st.layerBufs + 9 * d->layerCount;
+    st.kCache = st.layerBufs + 0 * totalLayers;
+    st.vCache = st.layerBufs + 1 * totalLayers;
+    st.kScale = st.layerBufs + 2 * totalLayers;
+    st.kZero = st.layerBufs + 3 * totalLayers;
+    st.vScale = st.layerBufs + 4 * totalLayers;
+    st.vZero = st.layerBufs + 5 * totalLayers;
+    st.stateS = st.layerBufs + 6 * totalLayers;
+    st.convHist = st.layerBufs + 7 * totalLayers;
+    st.idxKRaw = st.layerBufs + 8 * totalLayers;
+    st.idxKCache = st.layerBufs + 9 * totalLayers;
 
     st.h = createZeroed(s, (int64_t)sizeof(float) * mn, "h");
     st.act = createZeroed(s, (int64_t)sizeof(float) * maxM * d->ffnN, "act");
@@ -50,7 +52,7 @@ model_state createState(session s, const model_config* spec, int maxM, int vocab
     st.aProj = createZeroed(s, (int64_t)sizeof(float) * maxM * d->nV, "aProj");
     st.bProj = createZeroed(s, (int64_t)sizeof(float) * maxM * d->nV, "bProj");
 
-    for (int L = 0; L < spec->dims.layerCount; L++) {
+    for (int L = 0; L < totalLayers; L++) {
         const layer* ly = &spec->layers[L];
         if (ly->attn.type == ATTENTION_FULL || ly->attn.type == ATTENTION_SPARSE) {
             int64_t cacheBytes = (int64_t)d->kvRows * maxCtx;
@@ -174,6 +176,8 @@ model_state createState(session s, const model_config* spec, int maxM, int vocab
 
     if (d->experts > 0) {
         int slots = d->expertsPerTok + 1;
+        int totalExpLayers = totalLayers;
+        int stride = maxExperts + 1;
         uint32_t* idsInit = (uint32_t*)calloc((size_t)maxM * slots, sizeof(uint32_t));
         for (int m = 0; m < maxM; m++) {
             idsInit[m * slots + slots - 1] = (uint32_t)d->experts;
@@ -185,9 +189,61 @@ model_state createState(session s, const model_config* spec, int maxM, int vocab
         st.moeXn = createZeroed(s, (int64_t)sizeof(float) * maxM * d->K, "moeXn");
         st.moeH = createZeroed(s, (int64_t)sizeof(float) * maxM * slots * d->moeI, "moeH");
         st.moeP = createZeroed(s, (int64_t)sizeof(float) * maxM * slots * d->K, "moeP");
+        int maxGroups = 512;
+        uint32_t groupInit[4] = {0, 0, 0, 0};
+        st.moeGroupExpert = createZeroed(s, (int64_t)sizeof(uint32_t) * maxGroups, "moeGroupExpert");
+        st.moeGroupOffsets = createZeroed(s, (int64_t)sizeof(uint32_t) * (maxGroups + 1), "moeGroupOffsets");
+        st.moeGroupOrder = createZeroed(s, (int64_t)sizeof(uint32_t) * maxM * slots, "moeGroupOrder");
+        st.moeGroupCount = createBufferNamed(s.dev.device, s.dev.physicalDevice, groupInit, sizeof(uint32_t) * 4, MEMORY_RAM, "moeGroupCount");
+
+        uint32_t* mapInit = (uint32_t*)calloc((size_t)totalExpLayers * stride, sizeof(uint32_t));
+        uint32_t* hitsInit = (uint32_t*)calloc((size_t)totalExpLayers * stride, sizeof(uint32_t));
+        int vramRouted = spec->expertsVram;
+        if (vramRouted > d->experts - 1) vramRouted = d->experts - 1;
+        if (vramRouted < 1) vramRouted = 1;
+        for (int L = 0; L < totalExpLayers; L++) {
+            uint32_t* row = mapInit + (size_t)L * stride;
+            for (int e = 0; e < d->experts; e++) {
+                if (e < vramRouted) row[e] = (uint32_t)e;
+                else row[e] = 0x80000000u | (uint32_t)(e - vramRouted);
+            }
+            row[d->experts] = (uint32_t)vramRouted;
+        }
+        st.expertMap = createBufferNamed(s.dev.device, s.dev.physicalDevice, mapInit, (int64_t)sizeof(uint32_t) * totalExpLayers * stride, MEMORY_RAM, "expertMap");
+        st.expertHits = createBufferNamed(s.dev.device, s.dev.physicalDevice, hitsInit, (int64_t)sizeof(uint32_t) * totalExpLayers * stride, MEMORY_RAM, "expertHits");
+        free(mapInit);
+        free(hitsInit);
     }
 
-    buffer* bufs[62 + 8 * MODEL_MAX_LAYERS] = {
+    if (spec->mtpEnabled) {
+        st.mtpResid = createZeroed(s, (int64_t)sizeof(float) * maxM * d->resN, "mtpResid");
+        st.mtpH = createZeroed(s, (int64_t)sizeof(float) * maxM * d->resN, "mtpH");
+        st.mtpDraftProbs = createZeroed(s, (int64_t)sizeof(float) * MTP_MAX_DRAFTS * vocab, "mtpDraftProbs");
+        st.mtpTargetProbs = createZeroed(s, (int64_t)sizeof(float) * (MTP_MAX_DRAFTS + 1) * vocab, "mtpTargetProbs");
+        st.mtpLogits = createZeroed(s, (int64_t)sizeof(float) * (MTP_MAX_DRAFTS + 1) * vocab, "mtpLogits");
+        st.mtpArgMax = createZeroed(s, (int64_t)sizeof(uint32_t) * (MTP_MAX_DRAFTS + 1), "mtpArgMax");
+        uint32_t specInit[8] = {0};
+        st.mtpSpec = createBufferNamed(s.dev.device, s.dev.physicalDevice, specInit, sizeof(uint32_t) * 8, MEMORY_RAM, "mtpSpec");
+        uint32_t rngInit = 1;
+        st.mtpRng = createBufferNamed(s.dev.device, s.dev.physicalDevice, &rngInit, sizeof(uint32_t), MEMORY_RAM, "mtpRng");
+        st.stateBakS = (buffer*)calloc((size_t)totalLayers, sizeof(buffer));
+        st.convBak = (buffer*)calloc((size_t)totalLayers, sizeof(buffer));
+        for (int L = 0; L < totalLayers; L++) {
+            if (spec->layers[L].attn.type == ATTENTION_DELTA) {
+                st.stateBakS[L] = createZeroed(s, (int64_t)sizeof(float) * d->nV * d->dim * d->dim, "stateBakS");
+                st.convBak[L] = createZeroed(s, (int64_t)sizeof(float) * d->convHist * d->zqkvN, "convBak");
+                releaseStaging(s.dev.device, &st.stateBakS[L]);
+                releaseStaging(s.dev.device, &st.convBak[L]);
+            }
+        }
+        if (d->hasEngram) {
+            int convHistLen = (d->pleConvKernel - 1) * d->pleConvDilation;
+            st.mtpPleBak = createZeroed(s, (int64_t)sizeof(float) * convHistLen * d->resN, "pleConvBak");
+            releaseStaging(s.dev.device, &st.mtpPleBak);
+        }
+    }
+
+    buffer* bufs[100 + 8 * MODEL_MAX_LAYERS] = {
         &st.h, &st.act, &st.embStaged, &st.embOut, &st.yGated, &st.gdnNormSum, &st.attnOut, &st.gAttn, &st.qOut,
         &st.qProj, &st.kProj, &st.vProj, &st.zProj, &st.aProj, &st.bProj,
         &st.maxValue, &st.maxIndex, &st.result,
@@ -195,12 +251,14 @@ model_state createState(session s, const model_config* spec, int maxM, int vocab
         &st.ffnPartial, &st.linprojPartial, &st.attPartial, &st.smSum, &st.logits, &st.attScores,
         &st.a8, &st.aScale, &st.zeroK,
         &st.resid, &st.hcNormed, &st.hcDown, &st.hcMix, &st.hcMixed, &st.hcInj, &st.cur,
-        &st.pleEmb, &st.pleVal, &st.pleKey, &st.pleKeyNorm, &st.pleQueryNorm, &st.pleGated, &st.pleOut, &st.pleConvHist,
+        &st.pleEmb, &st.pleVal, &st.pleKey, &st.pleKeyNorm, &st.pleQueryNorm, &st.pleGated, &st.pleOut,
         &st.idxQ, &st.idxScores, &st.idxMask, &st.dbgHc, &st.dbgDelta, &st.dbgQ, &st.dbgResid,
-        &st.moeIds, &st.moeWeights, &st.moeSharedW, &st.moeXn, &st.moeH, &st.moeP
+        &st.moeIds, &st.moeWeights, &st.moeSharedW, &st.moeXn, &st.moeH, &st.moeP,
+        &st.moeGroupExpert, &st.moeGroupOffsets, &st.moeGroupOrder,
+        &st.mtpResid, &st.mtpH, &st.mtpDraftProbs, &st.mtpTargetProbs, &st.mtpLogits, &st.mtpArgMax
     };
-    int nb = 61;
-    for (int L = 0; L < d->layerCount; L++) {
+    int nb = 69;
+    for (int L = 0; L < totalLayers; L++) {
         if (spec->layers[L].attn.type == ATTENTION_FULL || spec->layers[L].attn.type == ATTENTION_SPARSE) {
             bufs[nb++] = &st.kCache[L];
             bufs[nb++] = &st.vCache[L];
@@ -214,21 +272,28 @@ model_state createState(session s, const model_config* spec, int maxM, int vocab
             bufs[nb++] = &st.idxKCache[L];
         }
     }
-    buffer transfer[62 + 8 * MODEL_MAX_LAYERS];
+    buffer transfer[100 + 8 * MODEL_MAX_LAYERS];
     for (int i = 0; i < nb; i++) transfer[i] = *bufs[i];
     createTransferAndCopy(s.dev.device, s.dev.queue, transfer, nb);
     for (int i = 0; i < nb; i++) releaseStaging(s.dev.device, bufs[i]);
 
-    buffer* persist[2 * MODEL_MAX_LAYERS + 1];
+    buffer* persist[4 * MODEL_MAX_LAYERS + 4];
     int np = 0;
-    for (int L = 0; L < d->layerCount; L++) {
+    for (int L = 0; L < totalLayers; L++) {
         if (spec->layers[L].attn.type == ATTENTION_DELTA) {
             persist[np++] = &st.stateS[L];
             persist[np++] = &st.convHist[L];
+            if (st.stateBakS != NULL && st.stateBakS[L].buffer != VK_NULL_HANDLE) {
+                persist[np++] = &st.stateBakS[L];
+                persist[np++] = &st.convBak[L];
+            }
         }
     }
+    if (d->arch == ARCH_QWEN4 && d->hasEngram && st.pleConvHist.buffer != VK_NULL_HANDLE) {
+        persist[np++] = &st.pleConvHist;
+    }
     persist[np++] = &st.sampleHistory;
-    buffer persistTransfer[2 * MODEL_MAX_LAYERS + 1];
+    buffer persistTransfer[4 * MODEL_MAX_LAYERS + 4];
     for (int i = 0; i < np; i++) persistTransfer[i] = *persist[i];
     createTransferAndCopy(s.dev.device, s.dev.queue, persistTransfer, np);
 
@@ -263,6 +328,15 @@ void destroyState(session s, model_state* st) {
         if (st->idxKRaw != NULL && st->idxKRaw[L].buffer != VK_NULL_HANDLE) destroyBuffer(s.dev.device, st->idxKRaw[L]);
         if (st->idxKCache != NULL && st->idxKCache[L].buffer != VK_NULL_HANDLE) destroyBuffer(s.dev.device, st->idxKCache[L]);
     }
+    if (st->stateBakS != NULL) {
+        for (int L = 0; L < st->layerCount; L++) {
+            if (st->stateBakS[L].buffer != VK_NULL_HANDLE) destroyBuffer(s.dev.device, st->stateBakS[L]);
+            if (st->convBak[L].buffer != VK_NULL_HANDLE) destroyBuffer(s.dev.device, st->convBak[L]);
+        }
+        free(st->stateBakS);
+        free(st->convBak);
+    }
+    destroyBuffer(s.dev.device, st->mtpPleBak);
     free(st->layerBufs);
     destroyBuffer(s.dev.device, st->position);
     destroyBuffer(s.dev.device, st->tokenIds);
@@ -317,6 +391,22 @@ void destroyState(session s, model_state* st) {
         destroyBuffer(s.dev.device, st->moeXn);
         destroyBuffer(s.dev.device, st->moeH);
         destroyBuffer(s.dev.device, st->moeP);
+        destroyBuffer(s.dev.device, st->moeGroupExpert);
+        destroyBuffer(s.dev.device, st->moeGroupOffsets);
+        destroyBuffer(s.dev.device, st->moeGroupOrder);
+        destroyBuffer(s.dev.device, st->moeGroupCount);
+        destroyBuffer(s.dev.device, st->expertMap);
+        destroyBuffer(s.dev.device, st->expertHits);
+    }
+    if (st->mtpResid.buffer != VK_NULL_HANDLE) {
+        destroyBuffer(s.dev.device, st->mtpResid);
+        destroyBuffer(s.dev.device, st->mtpH);
+        destroyBuffer(s.dev.device, st->mtpDraftProbs);
+        destroyBuffer(s.dev.device, st->mtpTargetProbs);
+        destroyBuffer(s.dev.device, st->mtpLogits);
+        destroyBuffer(s.dev.device, st->mtpArgMax);
+        destroyBuffer(s.dev.device, st->mtpSpec);
+        destroyBuffer(s.dev.device, st->mtpRng);
     }
     destroyBuffer(s.dev.device, st->logits);
     destroyBuffer(s.dev.device, st->sampleParams);

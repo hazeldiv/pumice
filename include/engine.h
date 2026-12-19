@@ -17,6 +17,10 @@ typedef struct {
     int64_t kvRamBudget;
     int64_t kvDiskBudget;
     const char* kvStoreDir;
+    const char* mtpPath;
+    int mtpQuant;
+    int mtpExport;
+    const char* mtpExportDir;
 } engine_options;
 
 typedef struct {
@@ -60,5 +64,8 @@ int engineFinishReason(const engine* e);
 int engineLastResume(const engine* e);
 void engineMemoryStats(int64_t* hostVisible, int64_t* deviceLocal);
 void engineKvStats(const engine* e, engine_kv_stats* out);
+int engineMtpEnabled(const engine* e);
+void engineSetMtp(engine* e, int enabled, int draftK);
+uint64_t engineMtpStats(const engine* e, int index);
 
 #endif

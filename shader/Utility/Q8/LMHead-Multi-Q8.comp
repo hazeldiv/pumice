@@ -1,0 +1,49 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#define TS 256
+#define MAXM 9
+
+layout(local_size_x = TS, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint M; uint N; uint K; uint block; } dims;
+
+layout(set = 0, binding = 0) readonly restrict buffer MatrixA { vec4 A[]; };
+layout(set = 0, binding = 1) readonly restrict buffer MatrixB { uvec4 B[]; };
+layout(set = 0, binding = 2) writeonly restrict buffer Logits { float logits[]; };
+layout(set = 0, binding = 3) readonly restrict buffer Scale { float16_t scale[]; };
+
+vec4 unpackI8(uint p) {
+    return vec4(ivec4(bitfieldExtract(int(p), 0, 8), bitfieldExtract(int(p), 8, 8),
+                      bitfieldExtract(int(p), 16, 8), bitfieldExtract(int(p), 24, 8)));
+}
+
+void main() {
+    uint col = gl_LocalInvocationID.x;
+    uint n = gl_WorkGroupID.x * TS + col;
+    if (n >= dims.N) return;
+    uint mcount = dims.M;
+    if (mcount > MAXM) mcount = MAXM;
+    float acc[MAXM];
+    for (uint m = 0u; m < MAXM; m++) acc[m] = 0.0;
+    uint wordsPerBlock = dims.block / 16u;
+    uint groups = dims.K / dims.block;
+    uint k4total = dims.K / 4u;
+    for (uint g = 0u; g < groups; g++) {
+        float sc = float(scale[g * dims.N + n]);
+        for (uint w = 0u; w < wordsPerBlock; w++) {
+            uint word = g * wordsPerBlock + w;
+            uvec4 raw = B[word * dims.N + n];
+            uint k4 = word * 4u;
+            for (uint m = 0u; m < mcount; m++) {
+                uint b = m * k4total + k4;
+                float d = dot(A[b + 0u], unpackI8(raw.x));
+                d += dot(A[b + 1u], unpackI8(raw.y));
+                d += dot(A[b + 2u], unpackI8(raw.z));
+                d += dot(A[b + 3u], unpackI8(raw.w));
+                acc[m] += sc * d;
+            }
+        }
+    }
+    for (uint m = 0u; m < mcount; m++) logits[m * dims.N + n] = acc[m];
+}

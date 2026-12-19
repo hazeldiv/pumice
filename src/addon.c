@@ -18,6 +18,8 @@ typedef struct {
     char* quantConfig;
     char* exportDir;
     char* kvStoreDir;
+    char* mtpPath;
+    char* mtpExportDir;
     engine* result;
     char error[256];
 } openJob;
@@ -41,6 +43,8 @@ typedef struct {
     int generated;
     int finishReason;
     int cachedTokens;
+    int mtpFlag;
+    int mtpK;
     char error[256];
 } generateJob;
 
@@ -110,6 +114,8 @@ static void openExecute(napi_env env, void* data) {
     job->opts.quantConfig = job->quantConfig;
     job->opts.exportDir = job->exportDir;
     job->opts.kvStoreDir = job->kvStoreDir;
+    job->opts.mtpPath = job->mtpPath;
+    job->opts.mtpExportDir = job->mtpExportDir;
     job->result = engineOpen(&job->opts, job->error, sizeof(job->error));
 }
 
@@ -134,6 +140,8 @@ static void openComplete(napi_env env, napi_status status, void* data) {
     free(job->quantConfig);
     free(job->exportDir);
     free(job->kvStoreDir);
+    free(job->mtpPath);
+    free(job->mtpExportDir);
     free(job);
 }
 
@@ -149,12 +157,16 @@ static napi_value createEngine(napi_env env, napi_callback_info info) {
     getStringProp(env, argv[0], "quantConfig", &job->quantConfig);
     getStringProp(env, argv[0], "exportDir", &job->exportDir);
     getStringProp(env, argv[0], "kvStoreDir", &job->kvStoreDir);
+    getStringProp(env, argv[0], "mtpPath", &job->mtpPath);
+    getStringProp(env, argv[0], "mtpExportDir", &job->mtpExportDir);
     job->opts.maxCtx = (int)getDoubleProp(env, argv[0], "maxCtx", 0);
     job->opts.prune = getBoolProp(env, argv[0], "prune", 0);
     job->opts.expertsVram = (int)getDoubleProp(env, argv[0], "expertsVram", 0);
     job->opts.exportModel = getBoolProp(env, argv[0], "exportModel", 0);
     job->opts.kvRamBudget = (int64_t)getDoubleProp(env, argv[0], "kvRamBudget", 0);
     job->opts.kvDiskBudget = (int64_t)getDoubleProp(env, argv[0], "kvDiskBudget", 0);
+    job->opts.mtpQuant = (int)getDoubleProp(env, argv[0], "mtpQuant", QUANT_Q4_32);
+    job->opts.mtpExport = getBoolProp(env, argv[0], "mtpExport", 0);
 
     if (job->weights == NULL) {
         free(job);
@@ -236,6 +248,22 @@ static napi_value engineInfo(napi_env env, napi_callback_info info) {
     napi_set_named_property(env, obj, "hostVisibleBytes", v);
     napi_create_double(env, (double)deviceLocal, &v);
     napi_set_named_property(env, obj, "deviceLocalBytes", v);
+    napi_get_boolean(env, engineMtpEnabled(e) != 0, &v);
+    napi_set_named_property(env, obj, "mtp", v);
+    napi_create_double(env, (double)engineMtpStats(e, 0), &v);
+    napi_set_named_property(env, obj, "mtpProposed", v);
+    napi_create_double(env, (double)engineMtpStats(e, 1), &v);
+    napi_set_named_property(env, obj, "mtpAccepted", v);
+    napi_create_double(env, (double)engineMtpStats(e, 2), &v);
+    napi_set_named_property(env, obj, "mtpVerifications", v);
+    napi_create_double(env, (double)engineMtpStats(e, 4), &v);
+    napi_set_named_property(env, obj, "mtpSwaps", v);
+    napi_create_double(env, (double)engineMtpStats(e, 5), &v);
+    napi_set_named_property(env, obj, "mtpRamHits", v);
+    napi_create_double(env, (double)engineMtpStats(e, 6), &v);
+    napi_set_named_property(env, obj, "mtpSamples", v);
+    napi_create_double(env, (double)engineMtpStats(e, 7), &v);
+    napi_set_named_property(env, obj, "mtpReplays", v);
     return obj;
 }
 
@@ -330,6 +358,11 @@ static void emitToken(void* ctx, uint32_t token, const char* delta, size_t delta
 static void generateExecute(napi_env env, void* data) {
     (void)env;
     generateJob* job = (generateJob*)data;
+    if (job->mtpFlag != -2) {
+        engineSetMtp(job->e, job->mtpFlag, job->mtpK > 0 ? job->mtpK : 3);
+    } else if (job->mtpK > 0) {
+        engineSetMtp(job->e, 1, job->mtpK);
+    }
     engineGenerate(job->e, job->prompt, job->promptCount, &job->params, job->seed, job->maxNew,
                    emitToken, job);
     job->finishReason = engineFinishReason(job->e);
@@ -400,6 +433,9 @@ static napi_value generate(napi_env env, napi_callback_info info) {
     job->params.topP = (float)getDoubleProp(env, argv[2], "topP", 1.0);
     job->params.minP = (float)getDoubleProp(env, argv[2], "minP", 0.0);
     job->params.presencePenalty = (float)getDoubleProp(env, argv[2], "presencePenalty", 0.0);
+    job->mtpFlag = getBoolProp(env, argv[2], "mtp", -2);
+    if (job->mtpFlag == -2) job->mtpFlag = getBoolProp(env, argv[2], "mtpEnabled", -2);
+    job->mtpK = (int)getDoubleProp(env, argv[2], "mtpK", -1);
     job->seed = (uint32_t)getDoubleProp(env, argv[2], "seed", 1);
     job->maxNew = (int)getDoubleProp(env, argv[2], "maxNew", 128);
     if (job->seed == 0) job->seed = 1;

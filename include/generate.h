@@ -47,6 +47,18 @@ typedef struct generator {
     int boundaryInterval;
     uint32_t* hostTok;
     int hostTokCap;
+    operation mtpOps[MODEL_MAX_OPS];
+    int mtpEnabled;
+    int draftK;
+    uint32_t* expertFreq;
+    uint32_t* expertLast;
+    uint32_t expertTick;
+    int expertsPerLayer;
+    int expertMapLayers;
+    uint64_t expertSwaps;
+    uint64_t expertHits;
+    uint64_t expertMisses;
+    uint64_t mtpStats[8];
 } generator;
 
 generator* createGenerator(session s, const model_config* spec, const char* weightDir, int verboseWeights);
@@ -71,6 +83,9 @@ void generatorDumpPrefill(generator* g, int rows);
 void generatorSetDumpLayers(generator* g, int layers);
 void generatorDumpDecodeStep(generator* g, int step);
 void generatorSetSampling(generator* g, const sample_params* p, uint32_t seed);
+void generatorSetMtp(generator* g, int enabled, int draftK);
+void generatorExpertLruUpdate(generator* g);
+void generatorMtpStats(const generator* g, int index);
 void generatorSetDumpHidden(generator* g, const char* dir, int reqIdx);
 void generatorSetDumpTopP(generator* g, const char* path);
 void generatorCloseDumpTopP(generator* g);

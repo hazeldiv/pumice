@@ -32,5 +32,23 @@ void clearStaging(VkDevice device, buffer* buf);
 void releaseStaging(VkDevice device, buffer* buf);
 void destroyBuffer(VkDevice device, buffer buf);
 void bufferMemoryTotals(int64_t* deviceLocal, int64_t* hostVisible);
+typedef struct buffer_copy_range {
+    buffer* src;
+    int64_t srcOffset;
+    buffer* dst;
+    int64_t dstOffset;
+    int64_t size;
+} buffer_copy_range;
+
+typedef struct buffer_swap_range {
+    buffer* a;
+    int64_t aOffset;
+    buffer* b;
+    int64_t bOffset;
+    int64_t size;
+} buffer_swap_range;
+
+void bufferCopyRanges(VkDevice device, VkQueue queue, const buffer_copy_range* ranges, int count);
+int bufferSwapRangesBatch(VkDevice device, VkPhysicalDevice physicalDevice, VkQueue queue, const buffer_swap_range* swaps, int count);
 
 #endif

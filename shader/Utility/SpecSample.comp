@@ -1,0 +1,88 @@
+#version 450
+#define TS 1024
+
+layout(local_size_x = TS, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint V; uint k; } p;
+
+layout(set = 0, binding = 0) readonly restrict buffer PProbs { float pprobs[]; };
+layout(set = 0, binding = 1) readonly restrict buffer QProbs { float qprobs[]; };
+layout(set = 0, binding = 2) buffer Rng { uint rng[]; };
+layout(set = 0, binding = 3) buffer Spec { uint spec[]; };
+
+shared float blockSum[TS];
+shared float cumBase[TS];
+shared float targetU;
+shared uint winBlock;
+shared uint outToken;
+
+uint xorshift32(uint x) {
+    x ^= x << 13u;
+    x ^= x >> 17u;
+    x ^= x << 5u;
+    return x;
+}
+
+float weightAt(uint j, uint row, bool residual) {
+    float pv = pprobs[row * p.V + j];
+    if (!residual) return (pv > 0.0) ? pv : 0.0;
+    float qv = qprobs[row * p.V + j];
+    float w = pv - qv;
+    return (w > 0.0) ? w : 0.0;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint accepted = spec[0];
+    bool residual = (accepted < p.k);
+    uint row = accepted;
+    uint V = p.V;
+    uint base = tid * (V / TS + 1u);
+    uint cnt = 0u;
+    if (base < V) cnt = min(V - base, V / TS + 1u);
+    float s = 0.0;
+    for (uint k = 0u; k < cnt; k++) s += weightAt(base + k, row, residual);
+    blockSum[tid] = s;
+    barrier();
+    if (tid == 0u) {
+        float acc = 0.0;
+        uint lastBlock = 0u;
+        for (uint i = 0u; i < TS; i++) {
+            cumBase[i] = acc;
+            if (blockSum[i] > 0.0) lastBlock = i;
+            acc += blockSum[i];
+        }
+        uint r = rng[0];
+        if (r == 0u) r = 0x9E3779B9u;
+        r = xorshift32(r);
+        rng[0] = r;
+        float u = float(r >> 8) * (1.0 / 16777216.0);
+        if (u >= 1.0) u = 0.99999994;
+        targetU = u * acc;
+        winBlock = lastBlock;
+        for (uint i = 0u; i < TS; i++) {
+            if (targetU < cumBase[i] + blockSum[i]) { winBlock = i; break; }
+        }
+    }
+    barrier();
+    if (tid == winBlock) {
+        float acc = cumBase[tid];
+        uint chosen = base;
+        uint last = base;
+        bool found = false;
+        for (uint k = 0u; k < cnt; k++) {
+            float w = weightAt(base + k, row, residual);
+            if (w > 0.0) last = base + k;
+            acc += w;
+            if (!found && targetU < acc) {
+                chosen = base + k;
+                found = true;
+            }
+        }
+        if (!found) chosen = last;
+        if (chosen >= V) chosen = V - 1u;
+        outToken = chosen;
+    }
+    barrier();
+    if (tid == 0u) spec[2] = outToken;
+}

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { chatStream, loadModel, openPath, unloadModel, type ModelEntry, type OpenResult } from "./api";
-import type { ChatMessage, LayerRow, ProbeInfo, Quant } from "../server/types";
+import { chatStream, loadModel, openPath, probeMtpSidecar, unloadModel, type ModelEntry, type OpenResult } from "./api";
+import type { ChatMessage, LayerRow, MtpProbeInfo, ProbeInfo, Quant } from "../server/types";
 import { ModelTab, type ModelForm } from "./components/ModelTab";
 import { SamplingTab, type SamplingState } from "./components/SamplingTab";
 import { ChatTab } from "./components/ChatTab";
@@ -24,10 +24,17 @@ const DEFAULT_FORM: ModelForm = {
   prune: false,
   exportModel: true,
   exportDir: "model",
+  mtpEnabled: false,
+  mtpPath: "",
+  mtpQuant: "q4_1_32",
+  mtpExport: false,
+  mtpExportDir: "exported",
 };
 
 const DEFAULT_SAMPLING: SamplingState = {
   enabled: false,
+  mtp: false,
+  mtpK: 3,
   temperature: 0.6,
   topK: 20,
   topP: 0.95,
@@ -49,6 +56,7 @@ export default function App() {
   const [models, setModels] = useState<ModelEntry[]>([]);
   const [scanPath, setScanPath] = useState("");
   const [info, setInfo] = useState<ProbeInfo | null>(null);
+  const [mtpInfo, setMtpInfo] = useState<MtpProbeInfo | null>(null);
   const [layers, setLayers] = useState<LayerRow[]>([]);
   const [form, setForm] = useState<ModelForm>(DEFAULT_FORM);
   const [status, setStatus] = useState("");
@@ -69,19 +77,51 @@ export default function App() {
         ffn: (p.ffnQuants[i] ?? "fp16") as Quant,
       })),
     );
-    setForm((f) => ({
-      ...f,
-      path: p.path,
-      maxCtx: p.maxCtx,
-      prefillChunk: p.prefillChunk,
-      embed: p.embed,
-      lmHead: p.lmHead,
-      embedLm: p.embed,
-      engram: p.engram ?? "q8_256",
-      expertsVram: p.experts > 0 ? Math.min(f.expertsVram || p.experts, p.experts) : 0,
-    }));
+    setForm((f) => {
+      const same = f.path === p.path;
+      const candidate = p.mtpCandidates?.[0] ?? "";
+      const mtpPath = candidate || (same ? f.mtpPath : "");
+      return {
+        ...f,
+        path: p.path,
+        maxCtx: p.maxCtx,
+        prefillChunk: p.prefillChunk,
+        embed: p.embed,
+        lmHead: p.lmHead,
+        embedLm: p.embed,
+        engram: p.engram ?? "q8_256",
+        expertsVram: p.experts > 0 ? Math.min(f.expertsVram || p.experts, p.experts) : 0,
+        mtpPath,
+        mtpEnabled: candidate ? true : (same ? f.mtpEnabled : false),
+        mtpExport: candidate ? false : (same ? f.mtpExport : false),
+      };
+    });
     setSampling((s) => ({ ...s, maxCtx: p.maxCtx, maxNew: Math.min(s.maxNew, p.maxCtx) }));
   };
+
+  useEffect(() => {
+    const target = form.mtpPath.trim();
+    if (!target) {
+      setMtpInfo(null);
+      return;
+    }
+    let alive = true;
+    const timer = setTimeout(() => {
+      probeMtpSidecar(target)
+        .then((r) => {
+          if (!alive) return;
+          setMtpInfo(r);
+          if (r.ok && r.baked) setForm((f) => ({ ...f, mtpQuant: r.quant, mtpExport: false }));
+        })
+        .catch(() => {
+          if (alive) setMtpInfo(null);
+        });
+    }, 250);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [form.mtpPath]);
 
   const open = async (target: string): Promise<OpenResult | null> => {
     const value = target.trim();
@@ -153,10 +193,16 @@ export default function App() {
         prune: form.prune,
         exportModel: form.exportModel,
         exportDir: form.exportDir,
+        mtpEnabled: form.mtpEnabled,
+        mtpPath: form.mtpPath,
+        mtpQuant: mtpInfo?.ok && mtpInfo.baked ? mtpInfo.quant : form.mtpQuant,
+        mtpExport: form.mtpEnabled && form.mtpExport && !(mtpInfo?.ok && mtpInfo.baked),
+        mtpExportDir: form.mtpExportDir,
         layers: layers.map((l) => ({ attn: l.attn, ffn: l.ffn })),
       });
       setLoaded(true);
       setStatus(`loaded ${result.info.name} (${result.info.kind})`);
+      if (result.engine?.mtp) setSampling((s) => ({ ...s, mtp: true }));
     } catch (e) {
       setStatus(String(e));
     } finally {
@@ -193,6 +239,8 @@ export default function App() {
             minP: sampling.enabled ? sampling.minP : 0,
             presencePenalty: sampling.enabled ? sampling.presencePenalty : 0,
             seed: sampling.seed,
+            mtp: sampling.mtp,
+            mtpK: sampling.mtpK,
           },
           maxNew: sampling.limitMaxNew ? sampling.maxNew : sampling.maxCtx,
         },
@@ -244,6 +292,7 @@ export default function App() {
           <ModelTab
             models={models}
             info={info}
+            mtpInfo={mtpInfo}
             layers={layers}
             form={form}
             status={status}

@@ -377,7 +377,7 @@ void main() {
         result[params.passIdx] = outTok;
         tokenIds[0] = outTok;
         uint pos = position[0];
-        if (penLen > 0u) history[pos % penLen] = outTok;
+        if (penLen > 0u) history[(pos + params.doIncrement) % penLen] = outTok;
         uint s = rng[0];
         if (s == 0u) s = 0x9E3779B9u;
         rng[0] = xorshift32(s);

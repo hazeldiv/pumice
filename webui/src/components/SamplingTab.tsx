@@ -2,6 +2,8 @@ import { NumberInput } from "./NumberInput";
 
 export interface SamplingState {
   enabled: boolean;
+  mtp: boolean;
+  mtpK: number;
   temperature: number;
   topK: number;
   topP: number;
@@ -57,11 +59,26 @@ export function SamplingTab({ state, onChange, onReset }: Props) {
     <div className="sampling">
       <div className="row">
         <label className="check">
+          <input type="checkbox" checked={state.mtp}
+            onChange={(e) => onChange({ mtp: e.target.checked })} />
+          MTP speculative decoding
+        </label>
+        <button className="secondary" onClick={onReset}>Reset to defaults</button>
+      </div>
+
+      {state.mtp && (
+        <div className="panel">
+          <Num label="Draft tokens (k)" value={state.mtpK} min={1} max={8}
+            onChange={(v) => onChange({ mtpK: Math.max(1, Math.min(8, Math.floor(v))) })} />
+        </div>
+      )}
+
+      <div className="row">
+        <label className="check">
           <input type="checkbox" checked={state.enabled}
             onChange={(e) => onChange({ enabled: e.target.checked })} />
           Sampling
         </label>
-        <button className="secondary" onClick={onReset}>Reset to defaults</button>
       </div>
 
       {state.enabled && (

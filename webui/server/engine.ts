@@ -33,6 +33,10 @@ export interface LoadOptions {
   kvRamBudget: number;
   kvDiskBudget: number;
   kvStoreDir: string;
+  mtpPath: string;
+  mtpQuant: number;
+  mtpExport: boolean;
+  mtpExportDir: string;
 }
 
 export interface ChatResult {
@@ -133,6 +137,10 @@ export class EngineManager {
       kvRamBudget: opts.kvRamBudget,
       kvDiskBudget: opts.kvDiskBudget,
       kvStoreDir: opts.kvStoreDir,
+      mtpPath: opts.mtpPath || undefined,
+      mtpQuant: opts.mtpQuant,
+      mtpExport: opts.mtpExport,
+      mtpExportDir: opts.mtpExportDir,
     });
     this.engine = engine;
     this.info = info;
@@ -164,6 +172,14 @@ export class EngineManager {
     kvDiskBudget: number;
     kvColdBytes: number;
     kvRestoreMs: number;
+    mtp: boolean;
+    mtpProposed: number;
+    mtpAccepted: number;
+    mtpVerifications: number;
+    mtpSwaps: number;
+    mtpRamHits: number;
+    mtpSamples: number;
+    mtpReplays: number;
   } | null {
     return this.engine ? this.addon.engineInfo(this.engine) : null;
   }

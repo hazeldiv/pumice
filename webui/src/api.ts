@@ -1,4 +1,4 @@
-import type { ChatMessage, ProbeInfo, Quant, QuantConfig, Sampling } from "../server/types";
+import type { ChatMessage, MtpProbeInfo, ProbeInfo, Quant, QuantConfig, Sampling } from "../server/types";
 
 export interface ModelEntry {
   path: string;
@@ -32,6 +32,11 @@ export interface LoadPayload {
   prune: boolean;
   exportModel: boolean;
   exportDir: string;
+  mtpEnabled: boolean;
+  mtpPath: string;
+  mtpQuant: Quant;
+  mtpExport: boolean;
+  mtpExportDir: string;
   layers: { attn: Quant; ffn: Quant }[];
 }
 
@@ -71,6 +76,15 @@ export async function probeModel(path: string): Promise<ProbeInfo> {
     body: JSON.stringify({ path }),
   });
   return json<ProbeInfo>(res);
+}
+
+export async function probeMtpSidecar(path: string): Promise<MtpProbeInfo> {
+  const res = await fetch("/api/probe-mtp", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path }),
+  });
+  return json<MtpProbeInfo>(res);
 }
 
 export async function loadModel(payload: LoadPayload): Promise<{ info: ProbeInfo; engine: any }> {
@@ -240,4 +254,4 @@ export async function stopScore(): Promise<void> {
   await fetch("/api/score/stop", { method: "POST" });
 }
 
-export type { ChatMessage, ProbeInfo, Quant, QuantConfig, Sampling };
+export type { ChatMessage, MtpProbeInfo, ProbeInfo, Quant, QuantConfig, Sampling };

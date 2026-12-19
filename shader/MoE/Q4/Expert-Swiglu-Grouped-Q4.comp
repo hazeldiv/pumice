@@ -1,0 +1,130 @@
+#version 450
+#define TS 256
+#define vec 4
+#define MAX_MEMBERS 16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = TS, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint K;
+    uint N;
+    uint slots;
+    uint vramExperts;
+    uint experts;
+    uint block;
+    uint mapBase;
+} dims;
+
+layout(set = 0, binding = 0) readonly restrict buffer Act { vec4 x[]; };
+layout(set = 0, binding = 1) readonly restrict buffer GroupExpert { uint groupExpert[]; };
+layout(set = 0, binding = 2) readonly restrict buffer GateUpV { uvec4 w[]; };
+layout(set = 0, binding = 3) readonly restrict buffer ScaleV { float16_t scale[]; };
+layout(set = 0, binding = 4) writeonly restrict buffer H { float h[]; };
+layout(set = 0, binding = 5) readonly restrict buffer GateUpR { uvec4 wr[]; };
+layout(set = 0, binding = 6) readonly restrict buffer ScaleR { float16_t scaleR[]; };
+layout(set = 0, binding = 7) readonly restrict buffer ExpertMap { uint mapv[]; };
+layout(set = 0, binding = 8) readonly restrict buffer GroupOffsets { uint offsets[]; };
+layout(set = 0, binding = 9) readonly restrict buffer GroupOrder { uint order[]; };
+layout(set = 0, binding = 10) readonly restrict buffer GroupCount { uint count[]; };
+
+vec4 unpackInt4x4(uint p) {
+    return vec4(ivec4(bitfieldExtract(int(p), 0, 4), bitfieldExtract(int(p), 4, 4),
+                      bitfieldExtract(int(p), 8, 4), bitfieldExtract(int(p), 12, 4)));
+}
+
+vec4 unpackInt4x4High(uint p) {
+    return vec4(ivec4(bitfieldExtract(int(p), 16, 4), bitfieldExtract(int(p), 20, 4),
+                      bitfieldExtract(int(p), 24, 4), bitfieldExtract(int(p), 28, 4)));
+}
+
+float dot32(uvec4 raw, vec4 x0, vec4 x1, vec4 x2, vec4 x3, vec4 x4, vec4 x5, vec4 x6, vec4 x7) {
+    float d = 0.0;
+    d += dot(x0, unpackInt4x4(raw.x));
+    d += dot(x1, unpackInt4x4High(raw.x));
+    d += dot(x2, unpackInt4x4(raw.y));
+    d += dot(x3, unpackInt4x4High(raw.y));
+    d += dot(x4, unpackInt4x4(raw.z));
+    d += dot(x5, unpackInt4x4High(raw.z));
+    d += dot(x6, unpackInt4x4(raw.w));
+    d += dot(x7, unpackInt4x4High(raw.w));
+    return d;
+}
+
+void main() {
+    uint col = gl_LocalInvocationID.x;
+    uint group = gl_WorkGroupID.y;
+    if (group >= count[0]) return;
+    uint j = gl_WorkGroupID.x * TS + col;
+    if (j >= dims.N) return;
+
+    uint begin = offsets[group];
+    uint end = offsets[group + 1];
+    uint members = end - begin;
+    if (members > MAX_MEMBERS) members = MAX_MEMBERS;
+
+    uint src = groupExpert[group];
+    uint loc = mapv[dims.mapBase + src];
+    bool useRam = (loc & 0x80000000u) != 0u;
+    uint e = loc & 0x7fffffffu;
+
+    uint nf = 2 * dims.N;
+    uint groupVec = dims.block / vec;
+    uint groups = dims.K / dims.block;
+    uint expertW = e * (dims.K / 32u) * nf;
+    uint expertS = e * groups * nf;
+    uint baseRow = expertW + j;
+    uint kvec = dims.K / vec;
+
+    float accG[MAX_MEMBERS];
+    float accU[MAX_MEMBERS];
+    for (uint t = 0u; t < MAX_MEMBERS; t++) {
+        accG[t] = 0.0;
+        accU[t] = 0.0;
+    }
+
+    for (uint g = 0u; g < groups; g++) {
+        float subG[MAX_MEMBERS];
+        float subU[MAX_MEMBERS];
+        for (uint t = 0u; t < MAX_MEMBERS; t++) {
+            subG[t] = 0.0;
+            subU[t] = 0.0;
+        }
+        uint kbase = g * groupVec;
+        for (uint k = 0u; k < groupVec; k += 8u) {
+            uvec4 rawG = useRam ? wr[baseRow] : w[baseRow];
+            uvec4 rawU = useRam ? wr[baseRow + dims.N] : w[baseRow + dims.N];
+            for (uint t = 0u; t < members; t++) {
+                uint orig = order[begin + t];
+                uint token = orig / dims.slots;
+                uint xb = token * kvec + kbase + k;
+                vec4 x0 = x[xb + 0u];
+                vec4 x1 = x[xb + 1u];
+                vec4 x2 = x[xb + 2u];
+                vec4 x3 = x[xb + 3u];
+                vec4 x4 = x[xb + 4u];
+                vec4 x5 = x[xb + 5u];
+                vec4 x6 = x[xb + 6u];
+                vec4 x7 = x[xb + 7u];
+                subG[t] += dot32(rawG, x0, x1, x2, x3, x4, x5, x6, x7);
+                subU[t] += dot32(rawU, x0, x1, x2, x3, x4, x5, x6, x7);
+            }
+            baseRow += nf;
+        }
+        uint siG = expertS + g * nf + j;
+        uint siU = siG + dims.N;
+        float scG = useRam ? float(scaleR[siG]) : float(scale[siG]);
+        float scU = useRam ? float(scaleR[siU]) : float(scale[siU]);
+        for (uint t = 0u; t < members; t++) {
+            accG[t] += scG * subG[t];
+            accU[t] += scU * subU[t];
+        }
+    }
+
+    for (uint t = 0u; t < members; t++) {
+        uint orig = order[begin + t];
+        float gate = accG[t] / (1.0 + exp2(-accG[t] * 1.44269504));
+        h[orig * dims.N + j] = gate * accU[t];
+    }
+}

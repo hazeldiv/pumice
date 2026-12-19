@@ -1,0 +1,102 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint V;
+    uint K;
+    uint hc;
+    uint prefill;
+    uint tokenRow;
+    uint hRow;
+} param;
+
+layout(set = 0, binding = 0) readonly restrict buffer TokenBuffer { uint tokenIds[]; };
+layout(set = 0, binding = 1) readonly restrict buffer EmbedBuffer { uvec4 lm[]; };
+layout(set = 0, binding = 2) readonly restrict buffer GammaE { vec4 gammaE[]; };
+layout(set = 0, binding = 3) readonly restrict buffer GammaH { vec4 gammaH[]; };
+layout(set = 0, binding = 4) readonly restrict buffer HInput { vec4 hIn[]; };
+layout(set = 0, binding = 5) readonly restrict buffer PrevH { vec4 prevH[]; };
+layout(set = 0, binding = 6) readonly restrict buffer EhW { uvec4 w[]; };
+layout(set = 0, binding = 7) writeonly restrict buffer Out { float outv[]; };
+
+shared vec4 eNorm[512];
+shared vec4 hNorm[2048];
+shared float red[256];
+
+float sumAll(float v, uint tid) {
+    red[tid] = v;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier();
+    }
+    return red[0];
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.y;
+    uint n = gl_WorkGroupID.x * 256u + tid;
+    uint token = (param.prefill != 0u) ? tokenIds[row] : tokenIds[param.tokenRow];
+    uint kvec = param.K / 4u;
+    uint resVec = param.hc * kvec;
+
+    float eSq = 0.0;
+    for (uint i = tid; i < kvec; i += 256u) {
+        uvec4 rawv = lm[(i / 2u) * param.V + token];
+        vec4 v = ((i & 1u) == 0u)
+            ? vec4(unpackHalf2x16(rawv.x), unpackHalf2x16(rawv.y))
+            : vec4(unpackHalf2x16(rawv.z), unpackHalf2x16(rawv.w));
+        eNorm[i] = v;
+        eSq += dot(v, v);
+    }
+    float eInv = inversesqrt(sumAll(eSq, tid) / float(param.K) + 1e-6);
+    barrier();
+    for (uint i = tid; i < kvec; i += 256u) {
+        eNorm[i] = eNorm[i] * eInv * gammaE[i];
+    }
+
+    float hSq = 0.0;
+    for (uint i = tid; i < resVec; i += 256u) {
+        vec4 v;
+        if (param.prefill != 0u) {
+            v = (row == 0u) ? prevH[i] : hIn[(row - 1u) * resVec + i];
+        } else {
+            v = hIn[param.hRow * resVec + i];
+        }
+        hNorm[i] = v;
+        hSq += dot(v, v);
+    }
+    float hInv = inversesqrt(sumAll(hSq, tid) / float(resVec * 4u) + 1e-6);
+    barrier();
+    for (uint i = tid; i < resVec; i += 256u) {
+        hNorm[i] = hNorm[i] * hInv * gammaH[i];
+    }
+    barrier();
+
+    if (n < param.K) {
+        for (uint b = 0u; b < param.hc; b++) {
+            float acc0 = 0.0;
+            float acc1 = 0.0;
+            uint totalWords = (2u * param.K) / 8u;
+            for (uint wi = 0u; wi < totalWords; wi++) {
+                uvec4 raw = w[wi * param.K + n];
+                vec4 w0 = vec4(unpackHalf2x16(raw.x), unpackHalf2x16(raw.y));
+                vec4 w1 = vec4(unpackHalf2x16(raw.z), unpackHalf2x16(raw.w));
+                uint k4 = wi * 2u;
+                vec4 a0;
+                vec4 a1;
+                if (k4 < kvec) a0 = eNorm[k4];
+                else a0 = hNorm[b * kvec + (k4 - kvec)];
+                if (k4 + 1u < kvec) a1 = eNorm[k4 + 1u];
+                else a1 = hNorm[b * kvec + (k4 + 1u - kvec)];
+                acc0 += dot(a0, w0);
+                acc1 += dot(a1, w1);
+            }
+            outv[(row * param.hc + b) * param.K + n] = acc0 + acc1;
+        }
+    }
+}

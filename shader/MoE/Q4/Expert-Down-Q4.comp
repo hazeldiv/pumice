@@ -13,6 +13,7 @@ layout(push_constant) uniform Params {
     uint vramExperts;
     uint experts;
     uint block;
+    uint mapBase;
 } dims;
 
 layout(set = 0, binding = 0) readonly restrict buffer H { vec4 h[]; };
@@ -22,6 +23,7 @@ layout(set = 0, binding = 3) readonly restrict buffer ScaleV { float16_t scale[]
 layout(set = 0, binding = 4) writeonly restrict buffer Partials { float p[]; };
 layout(set = 0, binding = 5) readonly restrict buffer DownR { uvec4 wr[]; };
 layout(set = 0, binding = 6) readonly restrict buffer ScaleR { float16_t scaleR[]; };
+layout(set = 0, binding = 7) readonly restrict buffer ExpertMap { uint mapv[]; };
 
 shared vec4 hCache[512];
 
@@ -42,8 +44,9 @@ void main() {
     if (j >= dims.N) return;
 
     uint src = ids[globalSlot];
-    bool useRam = (src != dims.experts - 1) && (src >= dims.vramExperts - 1);
-    uint e = useRam ? (src - (dims.vramExperts - 1)) : (src == dims.experts - 1 ? dims.vramExperts - 1 : src);
+    uint loc = mapv[dims.mapBase + src];
+    bool useRam = (loc & 0x80000000u) != 0u;
+    uint e = loc & 0x7fffffffu;
 
     uint groupVec = dims.block / vec;
     uint groups = dims.K / dims.block;

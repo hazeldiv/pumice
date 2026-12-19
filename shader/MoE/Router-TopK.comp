@@ -12,6 +12,7 @@ layout(push_constant) uniform Params {
     uint K;
     uint slots;
     uint applyNorm;
+    uint hitBase;
 } dims;
 
 layout(set = 0, binding = 0) readonly restrict buffer Act { vec4 x[]; };
@@ -22,6 +23,7 @@ layout(set = 0, binding = 4) writeonly restrict buffer Ids { uint ids[]; };
 layout(set = 0, binding = 5) writeonly restrict buffer Weights { float weights[]; };
 layout(set = 0, binding = 6) writeonly restrict buffer SharedW { float sharedW[]; };
 layout(set = 0, binding = 7) writeonly restrict buffer Xn { vec4 xn[]; };
+layout(set = 0, binding = 8) restrict buffer Hits { uint hits[]; };
 
 const float EPSILON = 1e-6;
 
@@ -99,7 +101,9 @@ void main() {
         for (uint s = 0; s < TOPK; s++) {
             ids[m * dims.slots + s] = selIdx[s];
             weights[m * dims.slots + s] = selProb[s] / selSum;
+            atomicAdd(hits[dims.hitBase + selIdx[s]], 1u);
         }
+        atomicAdd(hits[dims.hitBase + dims.N], 1u);
         float sg = 0.0;
         for (uint i = 0; i < TS; i++) sg += sgPart[i];
         sharedW[m] = 1.0 / (1.0 + exp(-sg));

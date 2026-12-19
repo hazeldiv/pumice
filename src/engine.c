@@ -32,6 +32,10 @@ struct engine {
     uint8_t* gdnScratch;
     int64_t gdnScratchBytes;
     int lastResume;
+    int mtpEnabled;
+    int mtpReady;
+    int draftK;
+    uint64_t mtpStats[8];
 };
 
 typedef struct {
@@ -316,6 +320,20 @@ engine* engineOpen(const engine_options* opts, char* err, size_t errCap) {
         setError(err, errCap, cfgErr[0] ? cfgErr : "cannot load model config");
         return NULL;
     }
+    if (opts->expertsVram > 0) e->spec.expertsVram = opts->expertsVram;
+    if (opts->mtpPath != NULL && opts->mtpPath[0] != '\0') {
+        char mtpErr[256] = {0};
+        if (loadMtpConfig(&e->spec, opts->mtpPath, opts->mtpQuant > 0 ? opts->mtpQuant : QUANT_Q4_32,
+                          opts->mtpExport, opts->mtpExportDir, mtpErr, sizeof(mtpErr)) != 0) {
+            free(e);
+            setError(err, errCap, mtpErr[0] ? mtpErr : "cannot configure MTP");
+            return NULL;
+        }
+        e->mtpEnabled = 1;
+        e->mtpReady = 1;
+        e->draftK = 3;
+    }
+
     const char* weights = e->spec.ggufPath[0] ? e->spec.ggufPath : opts->weights;
 
     char pumicePath[512];
@@ -324,7 +342,6 @@ engine* engineOpen(const engine_options* opts, char* err, size_t errCap) {
     parseEos(&e->spec.dims, pumiceSource ? pumicePath : weights, opts->prune);
 
     weightsSetExport(opts->exportModel ? 1 : 0);
-    if (opts->expertsVram > 0) e->spec.expertsVram = opts->expertsVram;
 
     bufferAllocClear();
     e->s = createSession();
@@ -527,6 +544,7 @@ void engineGenerate(engine* e, const uint32_t* prompt, size_t count, const sampl
     if (e == NULL || e->g == NULL) return;
     e->idCount = 0;
     if (e->decoded != NULL) e->decoded[0] = '\0';
+    generatorSetMtp(e->g, e->mtpEnabled, e->draftK);
     generatorSetSampling(e->g, params, seed);
 
     ensureSession(e, count + 1);
@@ -654,4 +672,26 @@ void engineKvStats(const engine* e, engine_kv_stats* out) {
     out->diskBudget = e->kv.diskBudget;
     out->coldBytes = e->kv.coldBytes;
     out->restoreMs = e->kv.statRestoreMs;
+}
+
+int engineMtpEnabled(const engine* e) {
+    return (e != NULL && e->mtpReady) ? 1 : 0;
+}
+
+void engineSetMtp(engine* e, int enabled, int draftK) {
+    if (e == NULL) return;
+    if (!e->mtpReady) {
+        e->mtpEnabled = 0;
+        return;
+    }
+    e->mtpEnabled = enabled ? 1 : 0;
+    if (draftK < 1) draftK = 1;
+    if (draftK > MTP_MAX_DRAFTS) draftK = MTP_MAX_DRAFTS;
+    e->draftK = draftK;
+    if (e->g != NULL) generatorSetMtp(e->g, e->mtpEnabled, e->draftK);
+}
+
+uint64_t engineMtpStats(const engine* e, int index) {
+    if (e == NULL || e->g == NULL || index < 0 || index >= 8) return 0;
+    return e->g->mtpStats[index];
 }

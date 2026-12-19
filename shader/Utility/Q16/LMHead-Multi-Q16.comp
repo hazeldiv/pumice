@@ -1,0 +1,35 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#define TS 256
+#define MAXM 9
+
+layout(local_size_x = TS, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint M; uint N; uint K; } dims;
+
+layout(set = 0, binding = 0) readonly restrict buffer MatrixA { vec4 A[]; };
+layout(set = 0, binding = 1) readonly restrict buffer MatrixB { uvec4 B[]; };
+layout(set = 0, binding = 2) writeonly restrict buffer Logits { float logits[]; };
+
+void main() {
+    uint col = gl_LocalInvocationID.x;
+    uint n = gl_WorkGroupID.x * TS + col;
+    if (n >= dims.N) return;
+    uint mcount = dims.M;
+    if (mcount > MAXM) mcount = MAXM;
+    float acc[MAXM];
+    for (uint m = 0u; m < MAXM; m++) acc[m] = 0.0;
+    uint words = dims.K / 8u;
+    uint k4total = dims.K / 4u;
+    for (uint wi = 0u; wi < words; wi++) {
+        uvec4 raw = B[wi * dims.N + n];
+        vec4 w0 = vec4(unpackHalf2x16(raw.x), unpackHalf2x16(raw.y));
+        vec4 w1 = vec4(unpackHalf2x16(raw.z), unpackHalf2x16(raw.w));
+        uint k4 = wi * 2u;
+        for (uint m = 0u; m < mcount; m++) {
+            acc[m] += dot(A[m * k4total + k4], w0) + dot(A[m * k4total + k4 + 1u], w1);
+        }
+    }
+    for (uint m = 0u; m < mcount; m++) logits[m * dims.N + n] = acc[m];
+}

@@ -1,7 +1,7 @@
 import path from "node:path";
 import type { LoadOptions } from "./engine";
 import { exportRoot, launchCwd } from "./paths";
-import { QUANT_SET, type ProbeInfo, type Quant, type QuantConfig } from "./types";
+import { QUANT_CODES, QUANT_SET, type ProbeInfo, type Quant, type QuantConfig } from "./types";
 
 export function toQuant(value: unknown, fallback: Quant = "fp16"): Quant {
   const s = String(value ?? "");
@@ -41,6 +41,9 @@ export function buildLoadOptions(target: string, info: ProbeInfo, body: any): Lo
     ? Boolean(body.prune)
     : (autoPrune !== undefined ? autoPrune !== "0" : info.kind !== "pumice");
 
+  const mtpEnabled = Boolean(body?.mtpEnabled ?? false) && Boolean(String(body?.mtpPath ?? "").trim());
+  const mtpPath = mtpEnabled ? resolveInput(String(body?.mtpPath ?? "").trim()) : "";
+  const mtpQuant = toQuant(body?.mtpQuant, "q4_1_32");
   return {
     path: target,
     quant,
@@ -52,5 +55,9 @@ export function buildLoadOptions(target: string, info: ProbeInfo, body: any): Lo
     kvRamBudget: Number(body?.kvRamBudget ?? 0),
     kvDiskBudget: Number(body?.kvDiskBudget ?? 0),
     kvStoreDir: String(body?.kvStoreDir ?? "kvstore"),
+    mtpPath,
+    mtpQuant: QUANT_CODES[mtpQuant],
+    mtpExport: Boolean(body?.mtpExport ?? false),
+    mtpExportDir: resolveInput(String(body?.mtpExportDir ?? body?.exportDir ?? exportRoot)),
   };
 }

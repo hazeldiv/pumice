@@ -1,0 +1,44 @@
+#version 450
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint V; uint k; } p;
+
+layout(set = 0, binding = 0) readonly restrict buffer PProbs { float pprobs[]; };
+layout(set = 0, binding = 1) readonly restrict buffer QProbs { float qprobs[]; };
+layout(set = 0, binding = 2) readonly restrict buffer Tokens { uint tokenIds[]; };
+layout(set = 0, binding = 3) buffer Rng { uint rng[]; };
+layout(set = 0, binding = 4) writeonly restrict buffer Spec { uint spec[]; };
+
+uint xorshift32(uint x) {
+    x ^= x << 13u;
+    x ^= x >> 17u;
+    x ^= x << 5u;
+    return x;
+}
+
+void main() {
+    uint r = rng[0];
+    if (r == 0u) r = 0x9E3779B9u;
+    uint accepted = 0u;
+    for (uint i = 0u; i < p.k; i++) {
+        uint d = tokenIds[1u + i];
+        if (d >= p.V) break;
+        float pv = pprobs[i * p.V + d];
+        float qv = qprobs[i * p.V + d];
+        r = xorshift32(r);
+        float u = float(r >> 8) * (1.0 / 16777216.0);
+        bool ok = false;
+        if (qv > 0.0) {
+            float ratio = pv / qv;
+            if (ratio > 1.0) ratio = 1.0;
+            ok = (u < ratio);
+        }
+        if (!ok) break;
+        accepted++;
+    }
+    rng[0] = r;
+    spec[0] = accepted;
+    spec[1] = (accepted < p.k) ? 1u : 0u;
+    spec[2] = 0u;
+}

@@ -192,6 +192,8 @@ function buildSampling(body: any): Sampling {
     minP: num(body.min_p, 0),
     presencePenalty,
     seed: Math.max(0, Math.floor(num(body.seed, 0))),
+    mtp: Boolean(body.mtp ?? body.mtp_enabled ?? false),
+    mtpK: Math.max(1, Math.min(8, Math.floor(num(body.mtp_k, 3)))),
   };
 }
 

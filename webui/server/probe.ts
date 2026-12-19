@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { QUANT_SET, type ProbeInfo, type Quant } from "./types";
+import { QUANT_SET, type MtpProbeInfo, type ProbeInfo, type Quant } from "./types";
 
 const QUANT_BY_VALUE: Record<number, Quant> = {
   4: "q4_1_32", 5: "q4_1_64", 6: "q4_1_128", 7: "q4_1_256",
@@ -573,6 +573,100 @@ export function readPumiceInfo(target: string): ProbeInfo {
   return info;
 }
 
+export function probeMtpInfo(target: string): MtpProbeInfo {
+  const ext = path.extname(target).toLowerCase();
+  const base = path.basename(target, ext);
+  const info: MtpProbeInfo = {
+    path: target,
+    kind: ext === ".pumice" ? "pumice" : "gguf",
+    ok: false,
+    baked: false,
+    quant: "q4_1_32",
+    errors: [],
+    name: base,
+  };
+  try {
+    if (ext === ".pumice") {
+      const { kvs } = readPumiceMeta(target);
+      if (Number(kvs.get("pumice.has_mtp") ?? 0) === 0) {
+        info.errors.push("pumice is not an MTP sidecar");
+        return info;
+      }
+      info.baked = true;
+      info.quant = QUANT_BY_VALUE[Number(kvs.get("pumice.mtp_quant") ?? 4)] ?? "q4_1_32";
+      info.name = String(kvs.get("general.name") ?? base);
+      info.ok = true;
+      return info;
+    }
+    if (ext !== ".gguf") {
+      info.errors.push("unsupported MTP file format");
+      return info;
+    }
+    const resolved = resolveGgufTarget(target);
+    if (resolved.status === "error") {
+      info.errors.push(resolved.error);
+      return info;
+    }
+    const canonical = resolved.status === "ok" ? resolved.canonical : target;
+    info.path = canonical;
+    info.name = path.basename(canonical, ".gguf");
+    const shards = resolved.status === "ok" ? resolved.group.shards.filter((s) => fs.existsSync(s)) : [target];
+    const meta = new Map<string, unknown>();
+    const tensors = new Set<string>();
+    for (let i = 0; i < shards.length; i++) {
+      const parsed = readGgufMeta(shards[i]);
+      if (i === 0) for (const [k, v] of parsed.meta) meta.set(k, v);
+      for (const name of parsed.tensors) tensors.add(name);
+    }
+    const arch = String(meta.get("general.architecture") ?? "");
+    if (arch !== "qwen4exp" || !tensors.has("blk.40.nextn.hc_head_norm.weight")) {
+      info.errors.push("gguf is not a qwen4 MTP sidecar");
+      return info;
+    }
+    info.name = String(meta.get("general.name") ?? info.name);
+    info.ok = true;
+    return info;
+  } catch (e) {
+    info.errors.push(String((e as Error)?.message ?? e));
+    return info;
+  }
+}
+
+function attachMtpCandidates(info: ProbeInfo, target: string): ProbeInfo {
+  if (!info.ok) return info;
+  let dir = target;
+  try {
+    if (fs.statSync(target).isFile()) dir = path.dirname(target);
+  } catch {
+    return info;
+  }
+  const out: string[] = [];
+  try {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      const ext = path.extname(entry.name).toLowerCase();
+      if (ext !== ".gguf" && ext !== ".pumice") continue;
+      if (!/(^|[._-])mtp([._-]|$)/i.test(entry.name)) continue;
+      const full = path.join(dir, entry.name);
+      if (path.resolve(full) === path.resolve(info.path)) continue;
+      if (ext === ".gguf") {
+        const resolved = resolveGgufTarget(full);
+        if (resolved.status === "error") continue;
+        const canonical = resolved.status === "ok" ? resolved.canonical : full;
+        if (path.resolve(canonical) !== path.resolve(full) && !canonical.endsWith(entry.name)) continue;
+        if (!out.includes(canonical)) out.push(canonical);
+      } else if (!out.includes(full)) {
+        out.push(full);
+      }
+    }
+  } catch {
+    return info;
+  }
+  out.sort();
+  info.mtpCandidates = out;
+  return info;
+}
+
 export function probeModel(target: string): ProbeInfo {
   const kind = modelKind(target);
   if (kind === "unknown") {
@@ -585,9 +679,11 @@ export function probeModel(target: string): ProbeInfo {
     return { ...emptyInfo("safetensors", target, path.basename(target)), errors: ["unsupported model path"] };
   }
   try {
-    if (kind === "safetensors") return validateSafetensors(resolveModelDir(target));
-    if (kind === "gguf") return readGgufInfo(target);
-    return readPumiceInfo(target);
+    let info: ProbeInfo;
+    if (kind === "safetensors") info = validateSafetensors(resolveModelDir(target));
+    else if (kind === "gguf") info = readGgufInfo(target);
+    else info = readPumiceInfo(target);
+    return attachMtpCandidates(info, target);
   } catch (e) {
     const info = emptyInfo(kind, target, path.basename(target));
     info.errors.push(String(e));
