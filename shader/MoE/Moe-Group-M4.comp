@@ -1,0 +1,77 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint slots;
+} dims;
+
+layout(set = 0, binding = 0) readonly restrict buffer Ids { uint ids[]; };
+layout(set = 0, binding = 1) writeonly restrict buffer GroupExpert { uint groupExpert[]; };
+layout(set = 0, binding = 2) writeonly restrict buffer GroupOffsets { uint offsets[]; };
+layout(set = 0, binding = 3) writeonly restrict buffer GroupOrder { uint order[]; };
+layout(set = 0, binding = 4) writeonly restrict buffer GroupCount { uint count[]; };
+
+shared uint idSh[256];
+shared uint firstIdx[512];
+shared uint groupOfId[512];
+shared uint sizeSh[256];
+shared uint offSh[257];
+shared uint gcount;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint total = dims.M * dims.slots;
+    if (total > 256u) total = 256u;
+    for (uint i = tid; i < 512u; i += 256u) firstIdx[i] = 0xFFFFFFFFu;
+    if (tid == 0u) gcount = 0u;
+    if (tid < total) idSh[tid] = ids[tid];
+    barrier();
+
+    if (tid < total) atomicMin(firstIdx[idSh[tid]], tid);
+    barrier();
+
+    if (tid < total && firstIdx[idSh[tid]] == tid) {
+        uint rank = 0u;
+        for (uint j = 0u; j < tid; j++) {
+            if (firstIdx[idSh[j]] == j) rank++;
+        }
+        groupOfId[idSh[tid]] = rank;
+        groupExpert[rank] = idSh[tid];
+        sizeSh[rank] = 0u;
+        atomicMax(gcount, rank + 1u);
+    }
+    barrier();
+
+    uint myId = 0u;
+    uint myGroup = 0u;
+    if (tid < total) {
+        myId = idSh[tid];
+        myGroup = groupOfId[myId];
+        atomicAdd(sizeSh[myGroup], 1u);
+    }
+    barrier();
+
+    if (tid == 0u) {
+        uint ng = gcount;
+        uint acc = 0u;
+        for (uint g = 0u; g < ng; g++) {
+            offSh[g] = acc;
+            offsets[g] = acc;
+            acc += sizeSh[g];
+        }
+        offSh[ng] = acc;
+        offsets[ng] = acc;
+        count[0] = ng;
+    }
+    barrier();
+
+    if (tid < total) {
+        uint pos = 0u;
+        for (uint j = 0u; j < tid; j++) {
+            if (idSh[j] == myId) pos++;
+        }
+        order[offSh[myGroup] + pos] = tid;
+    }
+}

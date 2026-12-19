@@ -1,0 +1,40 @@
+#version 450
+#define SNAP_ROWS 3
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint M; uint resN; uint kernel; uint dilation; uint realM; } p;
+
+layout(set = 0, binding = 0) readonly buffer Gn { float gn[]; };
+layout(set = 0, binding = 1) readonly buffer Gated { float gated[]; };
+layout(set = 0, binding = 2) readonly buffer ConvW { float convW[]; };
+layout(set = 0, binding = 3) buffer Hist { float hist[]; };
+layout(set = 0, binding = 4) writeonly buffer Out { float outv[]; };
+layout(set = 0, binding = 5) writeonly restrict buffer SnapBuffer { float snap[]; };
+
+void main() {
+    uint e = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (e >= p.resN) return;
+    int histLen = int((p.kernel - 1u) * p.dilation);
+    float h[16];
+    for (int j = 0; j < histLen; j++) h[j] = hist[j * p.resN + e];
+    uint steps = min(p.M, p.realM);
+    for (uint m = 0u; m < steps; m++) {
+        float cur = gn[m * p.resN + e];
+        float conv = 0.0;
+        for (uint t = 0u; t < p.kernel; t++) {
+            int lag = int((p.kernel - 1u - t) * p.dilation);
+            float xv = (lag == 0) ? cur : h[lag - 1];
+            conv += convW[e * p.kernel + t] * xv;
+        }
+        float silu = conv / (1.0 + exp(-conv));
+        outv[m * p.resN + e] = gated[m * p.resN + e] + silu;
+        for (int j = histLen - 1; j > 0; j--) h[j] = h[j - 1];
+        h[0] = cur;
+        if (m < SNAP_ROWS) {
+            uint base = m * uint(histLen) * p.resN + e;
+            for (int j = 0; j < histLen; j++) snap[base + uint(j) * p.resN] = h[j];
+        }
+    }
+    for (int j = 0; j < histLen; j++) hist[j * p.resN + e] = h[j];
+}

@@ -1,0 +1,115 @@
+#version 450
+#define TS 256
+#define TOPK 8
+#define MR 4
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = TS, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint M; uint N; uint K; uint chunks; uint slots; uint hitBase; } dims;
+
+layout(set = 0, binding = 0) readonly restrict buffer Partials { float part[]; };
+layout(set = 0, binding = 1) readonly restrict buffer Act { vec4 x[]; };
+layout(set = 0, binding = 2) readonly restrict buffer SharedGateW { uvec4 sgw[]; };
+layout(set = 0, binding = 3) restrict buffer Ids { uint ids[]; };
+layout(set = 0, binding = 4) writeonly restrict buffer Weights { float weights[]; };
+layout(set = 0, binding = 5) writeonly restrict buffer SharedW { float sharedW[]; };
+layout(set = 0, binding = 6) writeonly restrict buffer Xn { vec4 xn[]; };
+layout(set = 0, binding = 7) restrict buffer Hits { uint hits[]; };
+
+shared float probs[256];
+shared float sgPart[256];
+shared float avail[256];
+shared float redV[256];
+shared uint redI[256];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint e = gl_LocalInvocationID.x;
+    uint kvec = dims.K / 4u;
+
+    if (e < dims.N) {
+        float s = 0.0;
+        for (uint c = 0; c < dims.chunks; c++) s += part[(c * MR + row) * dims.N + e];
+        probs[e] = s;
+    }
+
+    uint xbase = row * kvec;
+    float sg = 0.0;
+    for (uint g = e; g < dims.K / 8u; g += TS) {
+        uvec4 raw = sgw[g];
+        sg += dot(x[xbase + g * 2u], vec4(unpackHalf2x16(raw.x), unpackHalf2x16(raw.y)));
+        sg += dot(x[xbase + g * 2u + 1u], vec4(unpackHalf2x16(raw.z), unpackHalf2x16(raw.w)));
+    }
+    sgPart[e] = sg;
+
+    for (uint i = e; i < kvec; i += TS) xn[xbase + i] = x[xbase + i];
+    barrier();
+
+    if (e == 0) {
+        float total = 0.0;
+        for (uint i = 0; i < TS; i++) total += sgPart[i];
+        sharedW[row] = 1.0 / (1.0 + exp(-total));
+    }
+
+    redV[e] = (e < dims.N) ? probs[e] : -1e30;
+    redI[e] = e;
+    barrier();
+    for (uint stride = TS / 2u; stride > 0u; stride >>= 1u) {
+        if (e < stride) {
+            float ov = redV[e + stride];
+            uint oi = redI[e + stride];
+            if (ov > redV[e] || (ov == redV[e] && oi < redI[e])) {
+                redV[e] = ov;
+                redI[e] = oi;
+            }
+        }
+        barrier();
+    }
+
+    float mx = redV[0];
+    if (e < dims.N) probs[e] = exp(probs[e] - mx);
+    barrier();
+
+    avail[e] = (e < dims.N) ? probs[e] : -1e30;
+    barrier();
+    float selV[TOPK];
+    for (uint s = 0; s < TOPK; s++) {
+        redV[e] = avail[e];
+        redI[e] = e;
+        barrier();
+        for (uint stride = TS / 2u; stride > 0u; stride >>= 1u) {
+            if (e < stride) {
+                float ov = redV[e + stride];
+                uint oi = redI[e + stride];
+                if (ov > redV[e] || (ov == redV[e] && oi < redI[e])) {
+                    redV[e] = ov;
+                    redI[e] = oi;
+                }
+            }
+            barrier();
+        }
+        if (e == 0) {
+            ids[row * dims.slots + s] = redI[0];
+            selV[s] = redV[0];
+        }
+        uint win = redI[0];
+        barrier();
+        if (e == win) avail[e] = -1e30;
+        barrier();
+    }
+
+    if (e == 0) {
+        float selSum = 0.0;
+        for (uint s = 0; s < TOPK; s++) selSum += selV[s];
+        for (uint s = 0; s < TOPK; s++) {
+            uint id = ids[row * dims.slots + s];
+            weights[row * dims.slots + s] = selV[s] / selSum;
+            atomicAdd(hits[dims.hitBase + id], 1u);
+        }
+        atomicAdd(hits[dims.hitBase + dims.N], 1u);
+    }
+}

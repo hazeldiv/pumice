@@ -129,8 +129,13 @@ static void addGemmAdd(generator* g, operation* ops, int* n, int L, const tensor
     if (quant_is_block(q)) bufs[b++] = wt->scale;
     bufs[b++] = residual;
     int k = (input.buffer == g->st.act.buffer) ? d->ffnN : wt->rows;
+    int small = m == 4 && isQ4arch(g) && quant_is_q4(q) && d->K % 32 == 0 && k % 128 == 0;
     int tn = quant_is_q4(q) ? 64 : 32;
     int push[] = {m, d->K, k, 0};
+    if (small) {
+        addOp(ops, n, "GEMM-ADD2-Q4-M4.spv", L, bufs, b, push, pushBlock(push, 3, q), d->K / 32, 1);
+        return;
+    }
     addOp(ops, n, model_shader("GEMM-ADD2", q), L, bufs, b, push, pushBlock(push, 3, q), d->K / tn, (m + 15) / 16);
 }
 
@@ -186,8 +191,13 @@ static void addLinearProj(generator* g, operation* ops, int* n, int L, int gemm,
     proBufs[1] = st->invRms;
     if (!isQ4arch(g)) addOp(ops, n, "RmsNorm-Prologue.spv", L, proBufs, 2, pushP, 1, m, 1);
     if (isQ4arch(g)) {
-        addOp(ops, n, model_shader("Plain-LinearProj-GEMM2", q), L, bufs, b, push, pushBlock(push, 8, q),
-              d->projN / 32, (m + 15) / 16);
+        if (m == 4 && quant_is_q4(q) && d->K % 128 == 0 && d->projN % 32 == 0) {
+            addOp(ops, n, "Plain-LinearProj-GEMM2-Q4-M4.spv", L, bufs, b, push, pushBlock(push, 8, q),
+                  d->projN / 32, 1);
+        } else {
+            addOp(ops, n, model_shader("Plain-LinearProj-GEMM2", q), L, bufs, b, push, pushBlock(push, 8, q),
+                  d->projN / 32, (m + 15) / 16);
+        }
     } else if (coopEligible(g, q, 1, m)) {
         addQuantAct(g, ops, n, input, w->gammaIn[L], st->invRms, 1, m, d->K);
         buffer cbufs[10] = {st->a8, st->aScale, w->proj[L].data, w->proj[L].scale,
@@ -344,8 +354,13 @@ static void buildAttention(generator* g, operation* ops, int* n, int L, int gemm
         if (isQ4arch(g)) {
             int tnQkv4 = quant_is_q4(q) ? 64 : 32;
             int pushQ4[] = {m, d->qkvN, d->K, 0};
-            addOp(ops, n, model_shader("Plain-QKV-GEMM2", q), L, qkvGBufs, bq2, pushQ4, pushBlock(pushQ4, 3, q),
-                  d->qkvN / tnQkv4, (m + 15) / 16);
+            if (m == 4 && quant_is_q4(q) && d->K % 128 == 0 && d->qkvN % 32 == 0) {
+                addOp(ops, n, "Plain-QKV-GEMM2-Q4-M4.spv", L, qkvGBufs, bq2, pushQ4, pushBlock(pushQ4, 3, q),
+                      d->qkvN / 32, 1);
+            } else {
+                addOp(ops, n, model_shader("Plain-QKV-GEMM2", q), L, qkvGBufs, bq2, pushQ4, pushBlock(pushQ4, 3, q),
+                      d->qkvN / tnQkv4, (m + 15) / 16);
+            }
         } else if (coopEligible(g, q, 1, m)) {
             addQuantAct(g, ops, n, st->h, w->gammaIn[L], st->invRms, 1, m, d->K);
             buffer cbufs[5] = {st->a8, st->aScale, w->proj[L].data, w->proj[L].scale, st->qkvRaw};
@@ -391,7 +406,10 @@ static void buildAttention(generator* g, operation* ops, int* n, int L, int gemm
                 qkBufs[bq++] = st->kZero[L];
             }
             qkBufs[bq++] = st->attScores;
-            addOp(ops, n, model_shader("Att-QK2", q), L, qkBufs, bq, pushA, 9, (ctx + 63) / 64, ((m + 15) / 16) * d->kvHeads);
+            int small = m == 4 && isQ4arch(g) && quant_is_q4(q);
+            int aTiles = small ? 1 : (m + 15) / 16;
+            addOp(ops, n, small ? "Att-QK2-Q4-M4.spv" : model_shader("Att-QK2", q), L, qkBufs, bq, pushA, 9,
+                  (ctx + 63) / 64, aTiles * d->kvHeads);
 
             buffer smBufs[3];
             int smc = 0;
@@ -410,7 +428,8 @@ static void buildAttention(generator* g, operation* ops, int* n, int L, int gemm
             }
             pvBufs[bp++] = st->attnOut;
             pvBufs[bp++] = st->smSum;
-            addOp(ops, n, model_shader("Att-PV2", q), L, pvBufs, bp, pushA, 9, d->headDim / 64, ((m + 15) / 16) * d->kvHeads);
+            addOp(ops, n, small ? "Att-PV2-Q4-M4.spv" : model_shader("Att-PV2", q), L, pvBufs, bp, pushA, 9,
+                  d->headDim / 64, aTiles * d->kvHeads);
         }
 
         buffer gateBufs[2];
@@ -517,15 +536,18 @@ static void buildDelta(generator* g, operation* ops, int* n, int L, int gemm, in
         addLinearProj(g, ops, n, L, gemm, m, st->h);
     }
 
-    buffer convBufs[] = {st->qProj, st->kProj, st->vProj, w->conv[L], st->convHist[L]};
+    int m4 = m == 4 && isQ4arch(g) && st->convSnap != NULL && st->stateSnap != NULL &&
+             st->convSnap[L].buffer != VK_NULL_HANDLE && st->stateSnap[L].buffer != VK_NULL_HANDLE;
+    buffer convBufs[6] = {st->qProj, st->kProj, st->vProj, w->conv[L], st->convHist[L], m4 ? st->convSnap[L] : st->convHist[L]};
     int pushConv[] = {m, d->projKOff, d->projVOff, d->zqkvN, realM};
-    addOp(ops, n, "Conv-SiLU.spv", L, convBufs, 5, pushConv, 5, d->zqkvN / 256, 1);
+    addOp(ops, n, m4 ? "Conv-SiLU-M4.spv" : "Conv-SiLU.spv", L, convBufs, m4 ? 6 : 5, pushConv, 5, d->zqkvN / 256, 1);
 
     int act = isQ4arch(g) ? 1 : 0;
-    buffer dnBufs[] = {st->qProj, st->kProj, st->vProj, st->aProj, st->bProj, st->stateS[L], st->yGated, st->zProj, w->attnNorm[L], w->aLog[L], w->dtBias[L]};
+    buffer dnBufs[12] = {st->qProj, st->kProj, st->vProj, st->aProj, st->bProj, st->stateS[L], st->yGated, st->zProj, w->attnNorm[L], w->aLog[L], w->dtBias[L], st->stateSnap != NULL ? st->stateSnap[L] : st->stateS[L]};
     if (gemm) {
         int pushDn[] = {m, d->nV, d->nQk, realM, act};
-        addOp(ops, n, "GatedDeltaNet-GEMM.spv", L, dnBufs, 11, pushDn, 5, d->nV, 1);
+        if (m4) addOp(ops, n, "GatedDeltaNet-GEMM-M4.spv", L, dnBufs, 12, pushDn, 5, d->nV, 1);
+        else addOp(ops, n, "GatedDeltaNet-GEMM.spv", L, dnBufs, 11, pushDn, 5, d->nV, 1);
     } else {
         int split2 = isQ4arch(g) && d->dim == 128 && getenv("PUMICE_GDN_OLD") == NULL;
         if (split2) {
@@ -581,6 +603,13 @@ static void buildMoe(generator* g, operation* ops, int* n, int L, int m, buffer 
         buffer fBufs[8] = {st->gemvPartial, st->h, w->sharedGate[L], st->moeIds, st->moeWeights, st->moeSharedW, st->moeXn, st->expertHits};
         int fPush[5] = {d->experts, d->K, slots, chunks, hitBase};
         addOp(ops, n, "Router-Finalize-Q4.spv", L, fBufs, 8, fPush, 5, 1, 1);
+    } else if (isQ4arch(g) && m >= 2 && m <= 4 && d->experts == 256 && d->K == 2048) {
+        buffer lBufs[3] = {st->h, w->router[L], st->gemvPartial};
+        int lPush[3] = {d->K, d->experts, m};
+        addOp(ops, n, "Router-Logits-M4.spv", L, lBufs, 3, lPush, 3, 32, 1);
+        buffer fBufs[8] = {st->gemvPartial, st->h, w->sharedGate[L], st->moeIds, st->moeWeights, st->moeSharedW, st->moeXn, st->expertHits};
+        int fPush[6] = {m, d->experts, d->K, 32, slots, hitBase};
+        addOp(ops, n, "Router-Finalize-M4.spv", L, fBufs, 8, fPush, 6, m, 1);
     } else {
         buffer rtBufs[9];
         rtBufs[0] = st->h;
@@ -598,9 +627,10 @@ static void buildMoe(generator* g, operation* ops, int* n, int L, int m, buffer 
 
     int grouped = isQ4arch(g) && (m > 1 && m <= MTP_MAX_GROUP_TOKENS);
     if (grouped) {
+        int m4grp = m <= 4;
         buffer gBufs[5] = {st->moeIds, st->moeGroupExpert, st->moeGroupOffsets, st->moeGroupOrder, st->moeGroupCount};
         int gPush[2] = {m, slots};
-        addOp(ops, n, "Moe-Group.spv", L, gBufs, 5, gPush, 2, 1, 1);
+        addOp(ops, n, m4grp ? "Moe-Group-M4.spv" : "Moe-Group.spv", L, gBufs, 5, gPush, 2, 1, 1);
 
         buffer guBufs[11] = {st->moeXn, st->moeGroupExpert, w->guPool[L].vramData, w->guPool[L].vramScale,
                              st->moeH, w->guPool[L].ramData, w->guPool[L].ramScale, st->expertMap,
@@ -608,7 +638,7 @@ static void buildMoe(generator* g, operation* ops, int* n, int L, int m, buffer 
         int pushG[7] = {d->K, d->moeI, slots, w->guPool[L].vramExperts, w->guPool[L].expertCount, 0, mapBase};
         int pcG = pushBlock(pushG, 5, eq);
         if (pcG < 7) pcG = 7;
-        addOp(ops, n, "Expert-Swiglu-Grouped-Q4.spv", L, guBufs, 11, pushG, pcG,
+        addOp(ops, n, m4grp ? "Expert-Swiglu-Grouped-Q4-M4.spv" : "Expert-Swiglu-Grouped-Q4.spv", L, guBufs, 11, pushG, pcG,
               d->moeI / 256, m * slots);
 
         buffer dnBufs[11] = {st->moeH, st->moeGroupExpert, w->dnPool[L].vramData, w->dnPool[L].vramScale,
@@ -617,7 +647,7 @@ static void buildMoe(generator* g, operation* ops, int* n, int L, int m, buffer 
         int pushD[7] = {d->moeI, d->K, slots, w->dnPool[L].vramExperts, w->dnPool[L].expertCount, 0, mapBase};
         int pcD = pushBlock(pushD, 5, eq);
         if (pcD < 7) pcD = 7;
-        addOp(ops, n, "Expert-Down-Grouped-Q4.spv", L, dnBufs, 11, pushD, pcD,
+        addOp(ops, n, m4grp ? "Expert-Down-Grouped-Q4-M4.spv" : "Expert-Down-Grouped-Q4.spv", L, dnBufs, 11, pushD, pcD,
               d->K / 256, m * slots);
     } else {
         buffer guBufs[8];
@@ -749,11 +779,11 @@ static void addLmHeadMulti(generator* g, operation* ops, int* n, buffer input, i
     }
 }
 
-static void addMtpProbOp(generator* g, operation* ops, int* n, int logitsRow, buffer probs, int probsRow, int tentCount) {
+static void addMtpProbOp(generator* g, operation* ops, int* n, int logitsRow, buffer probs, int probsRow, int tentCount, int rows) {
     model_state* st = &g->st;
     buffer bufs[5] = {st->mtpLogits, probs, st->sampleParams, st->sampleHistory, st->tokenIds};
     int push[4] = {g->vocab, logitsRow, probsRow, tentCount};
-    addOp(ops, n, "MtpProbs.spv", -1, bufs, 5, push, 4, 1, 1);
+    addOp(ops, n, "MtpProbs.spv", -1, bufs, 5, push, 4, rows, 1);
 }
 
 static void addMtpSampleToken(generator* g, operation* ops, int* n, buffer probs, int probsRow, int dstIndex, buffer rng) {
@@ -797,7 +827,7 @@ static int compileMtpDraftStep(generator* g, int step) {
     addMtpHead(g, ops, &n, 1);
     addLmHeadMulti(g, ops, &n, g->st.hcMixed, 1);
     if (g->sampling) {
-        addMtpProbOp(g, ops, &n, 0, g->st.mtpDraftProbs, step, step);
+        addMtpProbOp(g, ops, &n, 0, g->st.mtpDraftProbs, step, step, 1);
         addMtpSampleToken(g, ops, &n, g->st.mtpDraftProbs, step, step + 1, g->st.mtpRng);
     } else {
         addMtpArgMax(g, ops, &n, g->st.mtpLogits, g->st.tokenIds, step + 1, 1);
@@ -814,7 +844,7 @@ static int compileMtpCatchup(generator* g, int tokenRow) {
 }
 
 static void addMtpTargetProbs(generator* g, operation* ops, int* n, int k) {
-    for (int i = 0; i <= k; i++) addMtpProbOp(g, ops, n, i, g->st.mtpTargetProbs, i, i);
+    addMtpProbOp(g, ops, n, 0, g->st.mtpTargetProbs, 0, 0, k + 1);
 }
 
 static void addMtpSpecOps(generator* g, operation* ops, int* n, int k) {
@@ -833,8 +863,29 @@ static void addMtpSpecCommit(generator* g, operation* ops, int* n, int startPos,
     addOp(ops, n, "SpecCommit.spv", -1, bufs, 4, push, 4, 1, 1);
 }
 
+static int qwen4CanVerifyM4(const generator* g, int realM) {
+    if (realM < 1 || realM > 4) return 0;
+    if (g->dims->dim != 128) return 0;
+    if (g->st.stateSnap == NULL || g->st.convSnap == NULL) return 0;
+    if (g->dims->hasEngram && g->st.mtpPleSnap.buffer == VK_NULL_HANDLE) return 0;
+    for (int L = 0; L < g->layerCount; L++) {
+        if (!quant_is_q4(g->spec->layers[L].attn.q)) return 0;
+        if (g->spec->layers[L].attn.type == ATTENTION_DELTA &&
+            (g->st.stateSnap[L].buffer == VK_NULL_HANDLE || g->st.convSnap[L].buffer == VK_NULL_HANDLE)) return 0;
+    }
+    return 1;
+}
+
 static int compileQwen4VerifyLogits(generator* g, int m, int offset, int realM, int withHead) {
-    g->prefillOpCount = compileQwen4Prefill(g, m, offset, realM);
+    int vm = m;
+    if (m == 16 && qwen4CanVerifyM4(g, realM)) {
+        vm = 4;
+        if (g->st.tokenIds.mappedMemory != NULL) {
+            uint32_t* ids = (uint32_t*)g->st.tokenIds.mappedMemory;
+            for (int i = realM; i < 4; i++) ids[i] = 0;
+        }
+    }
+    g->prefillOpCount = compileQwen4Prefill(g, vm, offset, realM);
     int n = g->prefillOpCount;
     if (withHead) addLmHeadMulti(g, g->prefillOps, &n, g->st.hcMixed, realM);
     return n;
@@ -929,6 +980,12 @@ static void addHcDown(generator* g, operation* ops, int* n, buffer x, const tens
     if (wt->q != QUANT_FP16) {
         int q4 = quant_is_q4(wt->q);
         int al = q4 ? 32 : 16;
+        if (m == 4 && isQ4arch(g) && wt->q == QUANT_Q8_256 && K % 256 == 0) {
+            buffer bufs[4] = {x, wt->data, out, wt->scale};
+            int push[2] = {K, N};
+            addOp(ops, n, "MatVec-Q8-M4.spv", -1, bufs, 4, push, 2, (N + 15) / 16, 1);
+            return;
+        }
         if (m == 1 && N <= 512) {
             int xg = (N + 255) / 256;
             int maxChunks = (int)((int64_t)64 * 1024 / N);
@@ -1111,9 +1168,10 @@ static void buildPle(generator* g, operation* ops, int* n, int L, int m, int rea
     }
     addGroupNorm(g, ops, n, st->pleGated, w->pleNormConv[L], st->pleKeyNorm, d->resN, d->K, m);
     {
-        buffer bufs[5] = {st->pleKeyNorm, st->pleGated, w->pleConv[L], st->pleConvHist, st->pleOut};
+        int m4 = m == 4 && isQ4arch(g) && st->mtpPleSnap.buffer != VK_NULL_HANDLE;
+        buffer bufs[6] = {st->pleKeyNorm, st->pleGated, w->pleConv[L], st->pleConvHist, st->pleOut, st->mtpPleSnap};
         int push[5] = {m, d->resN, d->pleConvKernel, d->pleConvDilation, realM};
-        addOp(ops, n, "PleConv.spv", -1, bufs, 5, push, 5, (d->resN + 255) / 256, 1);
+        addOp(ops, n, m4 ? "PleConv-M4.spv" : "PleConv.spv", -1, bufs, m4 ? 6 : 5, push, 5, (d->resN + 255) / 256, 1);
     }
     addAdd2(g, ops, n, st->resid, st->pleOut, m * d->resN);
 }
@@ -1193,11 +1251,13 @@ static int compileQwen4Prefill(generator* g, int m, int offset, int realM) {
     model_state* st = &g->st;
     const model_dims* d = g->dims;
     int n = 0;
+    int ctx = ((offset + m + 15) / 16) * 16;
+    if (ctx > d->maxCtx) ctx = d->maxCtx;
     buffer gb[4] = {st->tokenIds, g->w.embed, st->embStaged, st->embOut};
     int pg[2] = {g->vocab, d->K};
     addOp(ops, &n, "Embed-Gather.spv", -1, gb, 4, pg, 2, m, 1);
     addBroadcast(g, ops, &n, st->embOut, st->resid, d->K, d->hcCount, m);
-    for (int L = 0; L < g->layerCount; L++) buildLayer4(g, ops, &n, L, 1, m, 0, offset + m, offset, realM);
+    for (int L = 0; L < g->layerCount; L++) buildLayer4(g, ops, &n, L, 1, m, 0, ctx, offset, realM);
     buildFinalMix(g, ops, &n, m);
     return n;
 }
@@ -1302,6 +1362,17 @@ generator* createGenerator(session s, const model_config* spec, const char* weig
         size_t n = (size_t)totalLayers * (size_t)g.expertsPerLayer;
         g.expertFreq = (uint32_t*)calloc(n, sizeof(uint32_t));
         g.expertLast = (uint32_t*)calloc(n, sizeof(uint32_t));
+        g.expertLoc = (uint32_t*)calloc(n, sizeof(uint32_t));
+        int vramRouted = spec->expertsVram;
+        if (vramRouted > spec->dims.experts - 1) vramRouted = spec->dims.experts - 1;
+        if (vramRouted < 1) vramRouted = 1;
+        for (int L = 0; L < totalLayers; L++) {
+            uint32_t* row = g.expertLoc + (size_t)L * (size_t)g.expertsPerLayer;
+            for (int e = 0; e < spec->dims.experts; e++) {
+                row[e] = e < vramRouted ? (uint32_t)e : (0x80000000u | (uint32_t)(e - vramRouted));
+            }
+            row[spec->dims.experts] = (uint32_t)vramRouted;
+        }
         g.expertMapLayers = totalLayers;
     }
     g.groupOpCount = compileDecodeGroup(&g, g.groupOps, 1);
@@ -1320,8 +1391,10 @@ void destroyGenerator(generator* g) {
     }
     free(g->expertFreq);
     free(g->expertLast);
+    free(g->expertLoc);
     g->expertFreq = NULL;
     g->expertLast = NULL;
+    g->expertLoc = NULL;
 }
 
 static void dumpBuffer(generator* g, buffer buf, const char* name, int64_t floats) {
@@ -1531,8 +1604,9 @@ static void qwen4PleEmb(generator* g, int startPos, int count) {
     if (count <= 0) return;
     int heads = d->pleHeads;
     int hd = d->pleHeadDim;
-    int64_t* rows = (int64_t*)malloc(sizeof(int64_t) * (size_t)heads);
-    float* emb = (float*)malloc(sizeof(float) * (size_t)heads * hd);
+    int totalRows = count * heads;
+    int64_t* rows = (int64_t*)malloc(sizeof(int64_t) * (size_t)totalRows);
+    float* emb = (float*)malloc(sizeof(float) * (size_t)totalRows * (size_t)hd);
     float* dst = (float*)g->st.pleEmb.mappedMemory;
     if (rows == NULL || emb == NULL || dst == NULL) {
         free(rows);
@@ -1557,12 +1631,16 @@ static void qwen4PleEmb(generator* g, int startPos, int count) {
                     mixed = (s == 0) ? term : (mixed ^ term);
                 }
                 int64_t id = (int64_t)(mixed % (uint64_t)d->pleHeadVocabSize[hidx]) + d->pleHeadOffset[hidx];
-                rows[hidx] = id;
+                rows[mi * heads + hidx] = id;
                 hidx++;
             }
         }
-        engramReadRowsParallel(&g->w.engram, rows, heads, emb, 4);
-        for (int k = 0; k < d->pleEmbedDim; k++) dst[(size_t)mi * d->pleEmbedDim + k] = emb[k];
+    }
+    if (totalRows >= 4) engramReadRowsParallel(&g->w.engram, rows, totalRows, emb, 8);
+    else engramReadRows(&g->w.engram, rows, totalRows, emb);
+    for (int mi = 0; mi < count; mi++) {
+        memcpy(dst + (size_t)mi * d->pleEmbedDim, emb + (size_t)mi * d->pleEmbedDim,
+               sizeof(float) * (size_t)d->pleEmbedDim);
     }
     free(rows);
     free(emb);
@@ -1804,6 +1882,38 @@ static void restoreTargetState(generator* g) {
     bufferCopyRanges(g->s.dev.device, g->s.dev.queue, ranges, n);
 }
 
+static void restoreTargetStatePrefix(generator* g, int row) {
+    model_state* st = &g->st;
+    const model_dims* d = g->dims;
+    buffer_copy_range ranges[2 * MODEL_MAX_LAYERS + 2];
+    int n = 0;
+    int64_t stateBytes = (int64_t)sizeof(float) * d->nV * d->dim * d->dim;
+    int64_t convBytes = (int64_t)sizeof(float) * d->convHist * d->zqkvN;
+    int64_t stateOff = (int64_t)row * stateBytes;
+    int64_t convOff = (int64_t)row * convBytes;
+    for (int L = 0; L < g->layerCount; L++) {
+        if (g->spec->layers[L].attn.type != ATTENTION_DELTA) continue;
+        int64_t ssz = stateOff + stateBytes <= st->stateSnap[L].size ? stateBytes : st->stateSnap[L].size - stateOff;
+        if (st->stateSnap[L].buffer != VK_NULL_HANDLE && ssz > 0) {
+            ranges[n++] = (buffer_copy_range){&st->stateSnap[L], stateOff, &st->stateS[L], 0, ssz};
+        }
+        int64_t csz = convOff + convBytes <= st->convSnap[L].size ? convBytes : st->convSnap[L].size - convOff;
+        if (st->convSnap[L].buffer != VK_NULL_HANDLE && csz > 0) {
+            ranges[n++] = (buffer_copy_range){&st->convSnap[L], convOff, &st->convHist[L], 0, csz};
+        }
+    }
+    if (d->hasEngram && st->pleConvHist.buffer != VK_NULL_HANDLE && st->mtpPleSnap.buffer != VK_NULL_HANDLE) {
+        int64_t pleFloats = (int64_t)(d->pleConvKernel - 1) * d->pleConvDilation * d->resN;
+        int64_t pleBytes = (int64_t)sizeof(float) * pleFloats;
+        int64_t pleOff = (int64_t)row * pleBytes;
+        int64_t psz = pleOff + pleBytes <= st->mtpPleSnap.size ? pleBytes : st->mtpPleSnap.size - pleOff;
+        if (psz > 0) ranges[n++] = (buffer_copy_range){&st->mtpPleSnap, pleOff, &st->pleConvHist, 0, psz};
+    }
+    int64_t residBytes = (int64_t)sizeof(float) * d->resN;
+    ranges[n++] = (buffer_copy_range){&st->resid, (int64_t)row * residBytes, &st->mtpH, 0, residBytes};
+    bufferCopyRanges(g->s.dev.device, g->s.dev.queue, ranges, n);
+}
+
 static void prepareMtpPle(generator* g, int startPos, int k, const uint32_t* seq) {
     const model_dims* d = g->dims;
     if (!d->hasEngram || g->hostTok == NULL || g->st.pleEmb.mappedMemory == NULL) return;
@@ -1847,7 +1957,8 @@ static void qwen4GenerateTokens(generator* g, const uint32_t* prompt, int nPromp
         while (count < maxNewTokens && !g->stop) {
             int P = (int)g->nextPos;
             if (P + 1 >= g->maxCtx) break;
-            int k = g->draftK;
+            int baseK = g->draftK == 0 ? g->autoK : g->draftK;
+            int k = baseK;
             if (k > MTP_MAX_DRAFTS) k = MTP_MAX_DRAFTS;
             int maxDraft = g->maxCtx - P - 1;
             if (k > maxDraft) k = maxDraft;
@@ -1864,7 +1975,8 @@ static void qwen4GenerateTokens(generator* g, const uint32_t* prompt, int nPromp
             }
             uint32_t seq[16] = {0};
             for (int i = 0; i <= k; i++) seq[i] = tmap[i];
-            snapshotTargetState(g);
+            int verifyM4 = qwen4CanVerifyM4(g, k + 1);
+            if (!verifyM4) snapshotTargetState(g);
             prepareMtpPle(g, P, k, seq);
             int tn = compileQwen4VerifyLogits(g, 16, P, k + 1, 1);
             executeLogged(g->s, g->prefillOps, tn, "mtp-verify", P);
@@ -1897,22 +2009,49 @@ static void qwen4GenerateTokens(generator* g, const uint32_t* prompt, int nPromp
             }
             g->mtpStats[2]++;
             g->mtpStats[1] += accepted;
-            if (accepted < (uint32_t)k) {
-                restoreTargetState(g);
-                int rn = compileQwen4Replay(g);
-                float* ple = (float*)g->st.pleEmb.mappedMemory;
-                for (int i = 0; i <= (int)accepted; i++) {
-                    if (ple != NULL && i > 0) {
-                        memcpy(ple, ple + (size_t)i * g->dims->pleEmbedDim,
-                               sizeof(float) * (size_t)g->dims->pleEmbedDim);
+            if (g->draftK == 0 && k == baseK) {
+                float rate = (float)accepted / (float)baseK;
+                if (g->autoSamples == 0) g->autoRate = rate;
+                else g->autoRate += 0.05f * (rate - g->autoRate);
+                g->autoSamples++;
+                int minSamples = g->autoK == 2 ? 12 : (g->autoK == 3 ? 8 : 6);
+                if (g->autoSamples >= minSamples) {
+                    int next = g->autoK;
+                    if (g->autoK == 2) {
+                        if (g->autoRate >= 0.84f) next = 3;
+                        else if (g->autoRate <= 0.12f) next = 1;
+                    } else if (g->autoK == 3) {
+                        if (g->autoRate <= 0.70f) next = 2;
+                    } else if (g->autoK == 1) {
+                        if (g->autoRate >= 0.35f) next = 2;
                     }
-                    tmap[0] = seq[i];
-                    stateSetPosition(g->s, &g->st, (uint32_t)(P + i));
-                    executeLogged(g->s, g->prefillOps, rn, "mtp-replay", P + i);
+                    if (next != g->autoK) {
+                        g->autoK = next;
+                        g->autoSamples = 0;
+                        g->autoRate = 0.0f;
+                    }
                 }
-                int cn = 0;
-                addCopyRange(g, g->mtpOps, &cn, g->st.resid, 0, g->st.mtpH, 0, g->dims->resN);
-                executeLogged(g->s, g->mtpOps, cn, "mtp-h", P);
+            }
+            if (accepted < (uint32_t)k) {
+                if (verifyM4) {
+                    restoreTargetStatePrefix(g, (int)accepted);
+                } else {
+                    restoreTargetState(g);
+                    int rn = compileQwen4Replay(g);
+                    float* ple = (float*)g->st.pleEmb.mappedMemory;
+                    for (int i = 0; i <= (int)accepted; i++) {
+                        if (ple != NULL && i > 0) {
+                            memcpy(ple, ple + (size_t)i * g->dims->pleEmbedDim,
+                                   sizeof(float) * (size_t)g->dims->pleEmbedDim);
+                        }
+                        tmap[0] = seq[i];
+                        stateSetPosition(g->s, &g->st, (uint32_t)(P + i));
+                        executeLogged(g->s, g->prefillOps, rn, "mtp-replay", P + i);
+                    }
+                    int cn = 0;
+                    addCopyRange(g, g->mtpOps, &cn, g->st.resid, 0, g->st.mtpH, 0, g->dims->resN);
+                    executeLogged(g->s, g->mtpOps, cn, "mtp-h", P);
+                }
                 g->mtpStats[7]++;
             } else {
                 stateSetPosition(g->s, &g->st, (uint32_t)(P + k));
@@ -2418,9 +2557,14 @@ void generatorSetMtp(generator* g, int enabled, int draftK) {
         return;
     }
     g->mtpEnabled = enabled ? 1 : 0;
-    if (draftK < 1) draftK = 1;
+    if (draftK < 0) draftK = 0;
     if (draftK > MTP_MAX_DRAFTS) draftK = MTP_MAX_DRAFTS;
     g->draftK = draftK;
+    if (draftK == 0) {
+        g->autoK = 2;
+        g->autoSamples = 0;
+        g->autoRate = 0.0f;
+    }
 }
 
 void generatorExpertLruUpdate(generator* g) {
@@ -2430,7 +2574,7 @@ void generatorExpertLruUpdate(generator* g) {
     if (d->experts <= 0 || st->expertHits.buffer == VK_NULL_HANDLE) return;
     uint32_t* hits = (uint32_t*)st->expertHits.mappedMemory;
     uint32_t* map = (uint32_t*)st->expertMap.mappedMemory;
-    if (hits == NULL || map == NULL) return;
+    if (hits == NULL || map == NULL || g->expertLoc == NULL) return;
     int stride = g->expertsPerLayer;
     int layers = g->expertMapLayers;
     size_t total = (size_t)layers * stride;
@@ -2451,40 +2595,39 @@ void generatorExpertLruUpdate(generator* g) {
     int nplan = 0;
     for (int L = 0; L < layers; L++) {
         size_t base = (size_t)L * stride;
+        uint32_t* locRow = g->expertLoc + base;
+        int cand = -1;
+        uint64_t bestCand = 0;
         for (int e = 0; e < stride; e++) {
             uint32_t h = hits[base + e];
             if (h == 0u) continue;
-            g->expertFreq[base + e] += h;
-            g->expertLast[base + e] = g->expertTick;
+            size_t idx = base + e;
+            g->expertFreq[idx] += h;
+            g->expertLast[idx] = g->expertTick;
             g->expertHits += h;
-            uint32_t loc = map[base + e];
+            uint32_t loc = locRow[e];
             if ((loc & 0x80000000u) != 0u) {
                 g->expertMisses += h;
                 g->mtpStats[5] += h;
+                if (e < d->experts && g->expertFreq[idx] >= 4u) {
+                    uint64_t score = ((uint64_t)g->expertFreq[idx] << 32) | g->expertLast[idx];
+                    if (cand < 0 || score > bestCand) {
+                        cand = e;
+                        bestCand = score;
+                    }
+                }
             }
         }
         expert_pool* gu = &g->w.guPool[L];
         expert_pool* dn = &g->w.dnPool[L];
         if (gu->ramData.buffer == VK_NULL_HANDLE) continue;
-        int cand = -1;
-        uint64_t bestCand = 0;
-        for (int e = 0; e < d->experts; e++) {
-            size_t idx = base + e;
-            if ((map[idx] & 0x80000000u) == 0u) continue;
-            if (hits[idx] == 0u || g->expertFreq[idx] < 4u) continue;
-            uint64_t score = ((uint64_t)g->expertFreq[idx] << 32) | g->expertLast[idx];
-            if (cand < 0 || score > bestCand) {
-                cand = e;
-                bestCand = score;
-            }
-        }
         if (cand < 0) continue;
         int victimId = -1;
         int victimSlot = -1;
         uint64_t worstScore = UINT64_MAX;
         for (int e = 0; e < d->experts; e++) {
             size_t idx = base + e;
-            uint32_t loc = map[idx];
+            uint32_t loc = locRow[e];
             if ((loc & 0x80000000u) != 0u) continue;
             if ((int)(loc & 0x7fffffffu) >= vramRouted) continue;
             uint64_t score = ((uint64_t)g->expertFreq[idx] << 32) | g->expertLast[idx];
@@ -2498,7 +2641,7 @@ void generatorExpertLruUpdate(generator* g) {
         uint32_t candFreq = g->expertFreq[base + cand];
         uint32_t victimFreq = g->expertFreq[base + victimId];
         if (candFreq < victimFreq * 2u) continue;
-        int ramSlot = (int)(map[base + cand] & 0x7fffffffu);
+        int ramSlot = (int)(locRow[cand] & 0x7fffffffu);
         planLayer[nplan] = L;
         planCand[nplan] = cand;
         planVictim[nplan] = victimId;
@@ -2519,10 +2662,13 @@ void generatorExpertLruUpdate(generator* g) {
     if (nplan > 0 && bufferSwapRangesBatch(g->s.dev.device, g->s.dev.physicalDevice, g->s.dev.queue, swaps, nswaps)) {
         for (int k = 0; k < nplan; k++) {
             size_t base = (size_t)planLayer[k] * stride;
+            uint32_t* locRow = g->expertLoc + base;
             int cand = planCand[k];
             int victim = planVictim[k];
             map[base + cand] = (uint32_t)planVictimSlot[k];
             map[base + victim] = 0x80000000u | (uint32_t)planRamSlot[k];
+            locRow[cand] = (uint32_t)planVictimSlot[k];
+            locRow[victim] = 0x80000000u | (uint32_t)planRamSlot[k];
             g->expertSwaps++;
             g->mtpStats[4]++;
             g->expertFreq[base + victim] >>= 1;
@@ -2629,6 +2775,3 @@ void generatorDumpSamplingDebug(generator* g, const uint32_t* generated, int nGe
     }
     free(hist);
 }
-
-
-

@@ -1,8 +1,9 @@
 #version 450
-#define TS 256
-#define TOPK 8
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #extension GL_KHR_shader_subgroup_basic : enable
+#define TS 1024
+#define NMAX 256
+#define TOPK 8
 
 layout(local_size_x = TS, local_size_y = 1, local_size_z = 1) in;
 
@@ -28,17 +29,21 @@ layout(set = 0, binding = 8) restrict buffer Hits { uint hits[]; };
 const float EPSILON = 1e-6;
 
 shared vec4 xCache[512];
-shared float probs[256];
-shared float sgPart[256];
-shared float subSums[8];
+shared float probs[NMAX];
+shared float rPart[4][NMAX];
+shared float sgPart[TS];
+shared float subSums[TS / 32];
 
 void main() {
     uint m = gl_WorkGroupID.x;
-    uint e = gl_LocalInvocationID.x;
-    uint kvec = dims.K / 4;
+    uint tid = gl_LocalInvocationID.x;
+    uint e = tid & 255u;
+    uint kg = tid >> 8u;
+    uint kvec = dims.K / 4u;
+    uint kblocks = dims.K / 8u;
 
     float sumSq = 0.0;
-    for (uint i = e; i < kvec; i += TS) {
+    for (uint i = tid; i < kvec; i += TS) {
         vec4 v = x[m * kvec + i];
         xCache[i] = v;
         sumSq += dot(v, v);
@@ -46,66 +51,69 @@ void main() {
     sumSq = subgroupAdd(sumSq);
     if (subgroupElect()) subSums[gl_SubgroupID] = sumSq;
     barrier();
-    float invRms;
-    if (e == 0) {
+    if (tid == 0u) {
+        uint groups = (TS + gl_SubgroupSize - 1u) / gl_SubgroupSize;
         float total = 0.0;
-        uint groups = (TS + gl_SubgroupSize - 1) / gl_SubgroupSize;
-        for (uint i = 0; i < groups; i++) total += subSums[i];
+        for (uint i = 0u; i < groups; i++) total += subSums[i];
         subSums[0] = inversesqrt(total / float(dims.K) + EPSILON);
     }
     barrier();
-    invRms = subSums[0];
+    float invRms = subSums[0];
 
-    for (uint i = e; i < kvec; i += TS) {
+    for (uint i = tid; i < kvec; i += TS) {
         vec4 nv = (dims.applyNorm == 1u) ? (xCache[i] * gamma[i] * invRms) : xCache[i];
         xCache[i] = nv;
         xn[m * kvec + i] = nv;
     }
     barrier();
 
+    float acc = 0.0;
     if (e < dims.N) {
-        float acc = 0.0;
-        uint base = e;
-        for (uint g = 0; g < dims.K / 8; g++) {
-            uvec4 raw = w[base];
-            acc += dot(xCache[g * 2], vec4(unpackHalf2x16(raw.x), unpackHalf2x16(raw.y)));
-            acc += dot(xCache[g * 2 + 1], vec4(unpackHalf2x16(raw.z), unpackHalf2x16(raw.w)));
-            base += dims.N;
+        for (uint g = kg; g < kblocks; g += 4u) {
+            uvec4 raw = w[g * dims.N + e];
+            acc += dot(xCache[g * 2u], vec4(unpackHalf2x16(raw.x), unpackHalf2x16(raw.y)));
+            acc += dot(xCache[g * 2u + 1u], vec4(unpackHalf2x16(raw.z), unpackHalf2x16(raw.w)));
         }
-        probs[e] = acc;
     }
+    rPart[kg][e] = acc;
 
-    sgPart[e] = 0.0;
-    for (uint g = e; g < dims.K / 8; g += TS) {
+    float sg = 0.0;
+    for (uint g = tid; g < kblocks; g += TS) {
         uvec4 raw = sgw[g];
-        sgPart[e] += dot(xCache[g * 2], vec4(unpackHalf2x16(raw.x), unpackHalf2x16(raw.y)));
-        sgPart[e] += dot(xCache[g * 2 + 1], vec4(unpackHalf2x16(raw.z), unpackHalf2x16(raw.w)));
+        sg += dot(xCache[g * 2u], vec4(unpackHalf2x16(raw.x), unpackHalf2x16(raw.y)));
+        sg += dot(xCache[g * 2u + 1u], vec4(unpackHalf2x16(raw.z), unpackHalf2x16(raw.w)));
+    }
+    sgPart[tid] = sg;
+    barrier();
+
+    if (kg == 0u && e < dims.N) {
+        probs[e] = (rPart[0][e] + rPart[1][e]) + (rPart[2][e] + rPart[3][e]);
     }
     barrier();
 
-    if (e == 0) {
+    if (tid == 0u) {
         float mx = probs[0];
-        for (uint i = 1; i < dims.N; i++) if (probs[i] > mx) mx = probs[i];
-        for (uint i = 0; i < dims.N; i++) probs[i] = exp(probs[i] - mx);
+        for (uint i = 1u; i < dims.N; i++) if (probs[i] > mx) mx = probs[i];
+        for (uint i = 0u; i < dims.N; i++) probs[i] = exp(probs[i] - mx);
         float selProb[TOPK];
         uint selIdx[TOPK];
         float selSum = 0.0;
-        for (uint s = 0; s < TOPK; s++) {
-            uint best = 0;
-            for (uint i = 1; i < dims.N; i++) if (probs[i] > probs[best]) best = i;
+        for (uint s = 0u; s < TOPK; s++) {
+            uint best = 0u;
+            for (uint i = 1u; i < dims.N; i++) if (probs[i] > probs[best]) best = i;
             selIdx[s] = best;
             selProb[s] = probs[best];
             selSum += probs[best];
             probs[best] = -1.0;
         }
-        for (uint s = 0; s < TOPK; s++) {
+        for (uint s = 0u; s < TOPK; s++) {
             ids[m * dims.slots + s] = selIdx[s];
             weights[m * dims.slots + s] = selProb[s] / selSum;
             atomicAdd(hits[dims.hitBase + selIdx[s]], 1u);
         }
         atomicAdd(hits[dims.hitBase + dims.N], 1u);
-        float sg = 0.0;
-        for (uint i = 0; i < TS; i++) sg += sgPart[i];
-        sharedW[m] = 1.0 / (1.0 + exp(-sg));
+        float sgSum = 0.0;
+        for (uint i = 0u; i < TS; i++) sgSum += sgPart[i];
+        sharedW[m] = 1.0 / (1.0 + exp(-sgSum));
     }
 }

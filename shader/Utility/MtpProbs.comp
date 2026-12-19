@@ -1,4 +1,6 @@
 #version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
 #define TS 1024
 #define MAX_PENALTY 1024
 #define PEN_WORDS 8192
@@ -27,77 +29,95 @@ layout(set = 0, binding = 2) readonly restrict buffer SamplerParams {
 layout(set = 0, binding = 3) readonly restrict buffer History { uint history[]; };
 layout(set = 0, binding = 4) readonly restrict buffer TokenIds { uint tokenIds[]; };
 
-shared float redF[TS];
-shared uint redU[TS];
 shared uint penBits[PEN_WORDS];
+shared float subSum[(TS + 31) / 32];
+shared uint subCnt[(TS + 31) / 32];
+shared float allSum;
+shared uint allCnt;
+shared float gThrP;
 
-float sumAll(float v, uint tid) {
-    barrier();
-    redF[tid] = v;
-    barrier();
-    for (uint s = TS / 2u; s > 0u; s >>= 1u) {
-        if (tid < s) redF[tid] += redF[tid + s];
-        barrier();
-    }
-    return redF[0];
-}
+uint lOff;
+uint pOff;
+uint tent;
 
 float maxAll(float v, uint tid) {
+    v = subgroupMax(v);
+    if (subgroupElect()) subSum[gl_SubgroupID] = v;
     barrier();
-    redF[tid] = v;
-    barrier();
-    for (uint s = TS / 2u; s > 0u; s >>= 1u) {
-        if (tid < s) redF[tid] = max(redF[tid], redF[tid + s]);
-        barrier();
+    if (tid == 0u) {
+        uint ns = (TS + gl_SubgroupSize - 1u) / gl_SubgroupSize;
+        float t = subSum[0];
+        for (uint i = 1u; i < ns; i++) t = max(t, subSum[i]);
+        allSum = t;
     }
-    return redF[0];
+    barrier();
+    return allSum;
 }
 
 float minAll(float v, uint tid) {
+    v = subgroupMin(v);
+    if (subgroupElect()) subSum[gl_SubgroupID] = v;
     barrier();
-    redF[tid] = v;
-    barrier();
-    for (uint s = TS / 2u; s > 0u; s >>= 1u) {
-        if (tid < s) redF[tid] = min(redF[tid], redF[tid + s]);
-        barrier();
+    if (tid == 0u) {
+        uint ns = (TS + gl_SubgroupSize - 1u) / gl_SubgroupSize;
+        float t = subSum[0];
+        for (uint i = 1u; i < ns; i++) t = min(t, subSum[i]);
+        allSum = t;
     }
-    return redF[0];
+    barrier();
+    return allSum;
 }
 
-uint countAll(uint v, uint tid) {
+float sumAll(float v, uint tid) {
+    v = subgroupAdd(v);
+    if (subgroupElect()) subSum[gl_SubgroupID] = v;
     barrier();
-    redU[tid] = v;
-    barrier();
-    for (uint s = TS / 2u; s > 0u; s >>= 1u) {
-        if (tid < s) redU[tid] += redU[tid + s];
-        barrier();
+    if (tid == 0u) {
+        uint ns = (TS + gl_SubgroupSize - 1u) / gl_SubgroupSize;
+        float t = 0.0;
+        for (uint i = 0u; i < ns; i++) t += subSum[i];
+        allSum = t;
     }
-    return redU[0];
+    barrier();
+    return allSum;
 }
 
-uint lBase;
-uint lCnt;
-uint lOut;
+uint countAll(uint c, uint tid) {
+    c = subgroupAdd(c);
+    if (subgroupElect()) subCnt[gl_SubgroupID] = c;
+    barrier();
+    if (tid == 0u) {
+        uint ns = (TS + gl_SubgroupSize - 1u) / gl_SubgroupSize;
+        uint t = 0u;
+        for (uint i = 0u; i < ns; i++) t += subCnt[i];
+        allCnt = t;
+    }
+    barrier();
+    return allCnt;
+}
 
-float massAbove(float thr, float gmax) {
-    float s = 0.0;
-    for (uint k = 0u; k < lCnt; k++) {
-        float a = probs[lOut + k];
-        if (a >= thr) s += exp(a - gmax);
+float mySum;
+float myMax;
+float myMin;
+
+float massAbove(float thr) {
+    if (myMax < thr) return 0.0f;
+    if (myMin >= thr) return mySum;
+    float s = 0.0f;
+    for (uint j = gl_LocalInvocationID.x; j < p.V; j += TS) {
+        float pv = probs[pOff + j];
+        s += (pv >= thr) ? pv : 0.0f;
     }
     return s;
 }
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x;
     uint V = p.V;
-    uint base = tid * (V / TS + 1u);
-    uint cnt = 0u;
-    if (base < V) cnt = min(V - base, V / TS + 1u);
-    lBase = base;
-    lCnt = cnt;
-    lOut = p.probsRow * V + base;
-    uint logBase = p.logitsRow * V + base;
+    lOff = (p.logitsRow + row) * V;
+    pOff = (p.probsRow + row) * V;
+    tent = p.tentCount + row;
 
     uint penLen = sp.penaltyLength;
     if (penLen > MAX_PENALTY) penLen = MAX_PENALTY;
@@ -113,7 +133,7 @@ void main() {
             uint id = history[i];
             if (id < PEN_WORDS * 32u) atomicOr(penBits[id >> 5u], 1u << (id & 31u));
         }
-        for (uint i = tid; i < p.tentCount; i += TS) {
+        for (uint i = tid; i < tent; i += TS) {
             uint id = tokenIds[1u + i];
             if (id < PEN_WORDS * 32u) atomicOr(penBits[id >> 5u], 1u << (id & 31u));
         }
@@ -122,68 +142,91 @@ void main() {
 
     float lmax = -3.4e38f;
     float lmin = 3.4e38f;
-    for (uint k = 0u; k < cnt; k++) {
-        uint j = base + k;
-        float a = logits[logBase + k] * invT;
+    for (uint j = tid; j < V; j += TS) {
+        float a = logits[lOff + j] * invT;
         if (doPen && ((penBits[j >> 5u] >> (j & 31u)) & 1u) != 0u) {
             if (rep != 1.0) a = (a > 0.0) ? (a / rep) : (a * rep);
             a -= pres;
         }
-        probs[lOut + k] = a;
+        probs[pOff + j] = a;
         lmax = max(lmax, a);
         lmin = min(lmin, a);
     }
     float gMax = maxAll(lmax, tid);
     float gMin = minAll(lmin, tid);
 
-    float zlocal = 0.0;
-    for (uint k = 0u; k < cnt; k++) zlocal += exp(probs[lOut + k] - gMax);
-    float Zall = sumAll(zlocal, tid);
+    mySum = 0.0f;
+    myMax = 0.0f;
+    myMin = 1.0f;
+    for (uint j = tid; j < V; j += TS) {
+        float pv = exp(probs[pOff + j] - gMax);
+        probs[pOff + j] = pv;
+        mySum += pv;
+        myMax = max(myMax, pv);
+        myMin = min(myMin, pv);
+    }
+    float Zall = sumAll(mySum, tid);
+
+    if (tid == 0u) gThrP = 0.0f;
+    barrier();
 
     uint topK = sp.topK;
     if (topK > V) topK = V;
-    float thr = gMin;
-    float Zref = Zall;
-
     if (topK > 0u) {
-        float lo = gMin;
-        float hi = gMax;
+        float gLo = gMin;
+        float gHi = gMax;
         for (uint it = 0u; it < BISECT; it++) {
-            float mid = 0.5 * (lo + hi);
+            if (tid == 0u) gThrP = exp(0.5f * (gLo + gHi) - gMax);
+            barrier();
             uint c = 0u;
-            for (uint k = 0u; k < cnt; k++) if (probs[lOut + k] >= mid) c++;
+            if (myMax >= gThrP) {
+                for (uint j = tid; j < V; j += TS) {
+                    c += (probs[pOff + j] >= gThrP) ? 1u : 0u;
+                }
+            }
             uint total = countAll(c, tid);
-            if (total >= topK) lo = mid; else hi = mid;
+            if (tid == 0u) {
+                float mid = 0.5f * (gLo + gHi);
+                if (total >= topK) gLo = mid; else gHi = mid;
+            }
+            barrier();
         }
-        thr = lo;
-        float m = massAbove(thr, gMax);
-        Zref = sumAll(m, tid);
+        if (tid == 0u) gThrP = exp(gLo - gMax);
+        barrier();
     }
 
     float topP = sp.topP;
-    if (topP < 1.0 && topP > 0.0) {
-        float target = topP * Zref;
-        float lo = gMin;
-        float hi = gMax;
+    if (topP < 1.0f && topP > 0.0f) {
+        float Zk = Zall;
+        if (topK > 0u) Zk = sumAll(massAbove(gThrP), tid);
+        if (tid == 0u) allSum = topP * Zk;
+        barrier();
+        float target = allSum;
+        float gLo = gMin;
+        float gHi = gMax;
         for (uint it = 0u; it < BISECT; it++) {
-            float mid = 0.5 * (lo + hi);
-            float m = massAbove(mid, gMax);
-            float total = sumAll(m, tid);
-            if (total >= target) lo = mid; else hi = mid;
+            if (tid == 0u) gThrP = exp(0.5f * (gLo + gHi) - gMax);
+            barrier();
+            float s = sumAll(massAbove(gThrP), tid);
+            if (tid == 0u) {
+                float mid = 0.5f * (gLo + gHi);
+                if (s >= target) gLo = mid; else gHi = mid;
+            }
+            barrier();
         }
-        if (lo > thr) thr = lo;
+        if (tid == 0u) gThrP = exp(gLo - gMax);
+        barrier();
     }
 
-    if (sp.minP > 0.0) {
-        float mp = gMax + log(sp.minP);
-        if (mp > thr) thr = mp;
+    if (sp.minP > 0.0f) {
+        if (tid == 0u && gThrP < sp.minP) gThrP = sp.minP;
+        barrier();
     }
 
-    float zk = massAbove(thr, gMax);
-    float Zkept = sumAll(zk, tid);
-    if (!(Zkept > 0.0)) Zkept = 1.0;
-    for (uint k = 0u; k < cnt; k++) {
-        float a = probs[lOut + k];
-        probs[lOut + k] = (a >= thr) ? exp(a - gMax) / Zkept : 0.0;
+    float Zkept = sumAll(massAbove(gThrP), tid);
+    if (!(Zkept > 0.0f)) Zkept = 1.0f;
+    for (uint j = tid; j < V; j += TS) {
+        float pv = probs[pOff + j];
+        probs[pOff + j] = (pv >= gThrP) ? pv / Zkept : 0.0f;
     }
 }

@@ -52,7 +52,11 @@ typedef struct generator {
     int draftK;
     uint32_t* expertFreq;
     uint32_t* expertLast;
+    uint32_t* expertLoc;
     uint32_t expertTick;
+    int autoK;
+    int autoSamples;
+    float autoRate;
     int expertsPerLayer;
     int expertMapLayers;
     uint64_t expertSwaps;

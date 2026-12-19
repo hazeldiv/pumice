@@ -1,0 +1,75 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#define TN 16
+#define MR 4
+#define KS 16
+
+layout(local_size_x = TN, local_size_y = KS, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint K; uint N; } p;
+
+layout(set = 0, binding = 0) readonly restrict buffer X { vec4 x[]; };
+layout(set = 0, binding = 1) readonly restrict buffer W { uvec4 w[]; };
+layout(set = 0, binding = 2) writeonly restrict buffer O { float o[]; };
+layout(set = 0, binding = 3) readonly restrict buffer Sc { float16_t scale[]; };
+
+shared float part[MR][KS][TN];
+
+vec4 unpackInt8x4(uint v) {
+    return vec4(ivec4(bitfieldExtract(int(v), 0, 8), bitfieldExtract(int(v), 8, 8),
+                      bitfieldExtract(int(v), 16, 8), bitfieldExtract(int(v), 24, 8)));
+}
+
+void main() {
+    uint col = gl_LocalInvocationID.x;
+    uint ks = gl_LocalInvocationID.y;
+    uint n = gl_WorkGroupID.x * TN + col;
+    uint kvec = p.K / 4u;
+    uint blocks = p.K / 16u;
+    bool valid = n < p.N;
+    float a0 = 0.0;
+    float a1 = 0.0;
+    float a2 = 0.0;
+    float a3 = 0.0;
+    if (valid) {
+        for (uint kb = ks; kb < blocks; kb += KS) {
+            uvec4 raw = w[kb * p.N + n];
+            float sc = float(scale[(kb / 16u) * p.N + n]);
+            uint xi = kb * 4u;
+            vec4 w0 = unpackInt8x4(raw.x);
+            vec4 w1 = unpackInt8x4(raw.y);
+            vec4 w2 = unpackInt8x4(raw.z);
+            vec4 w3 = unpackInt8x4(raw.w);
+            float d0 = dot(x[xi], w0) + dot(x[xi + 1u], w1) + dot(x[xi + 2u], w2) + dot(x[xi + 3u], w3);
+            float d1 = dot(x[kvec + xi], w0) + dot(x[kvec + xi + 1u], w1) + dot(x[kvec + xi + 2u], w2) + dot(x[kvec + xi + 3u], w3);
+            float d2 = dot(x[2u * kvec + xi], w0) + dot(x[2u * kvec + xi + 1u], w1) + dot(x[2u * kvec + xi + 2u], w2) + dot(x[2u * kvec + xi + 3u], w3);
+            float d3 = dot(x[3u * kvec + xi], w0) + dot(x[3u * kvec + xi + 1u], w1) + dot(x[3u * kvec + xi + 2u], w2) + dot(x[3u * kvec + xi + 3u], w3);
+            a0 += sc * d0;
+            a1 += sc * d1;
+            a2 += sc * d2;
+            a3 += sc * d3;
+        }
+    }
+    part[0][ks][col] = a0;
+    part[1][ks][col] = a1;
+    part[2][ks][col] = a2;
+    part[3][ks][col] = a3;
+    barrier();
+    if (ks == 0u && valid) {
+        float s0 = 0.0;
+        float s1 = 0.0;
+        float s2 = 0.0;
+        float s3 = 0.0;
+        for (uint i = 0u; i < KS; i++) {
+            s0 += part[0][i][col];
+            s1 += part[1][i][col];
+            s2 += part[2][i][col];
+            s3 += part[3][i][col];
+        }
+        o[n] = s0;
+        o[p.N + n] = s1;
+        o[2u * p.N + n] = s2;
+        o[3u * p.N + n] = s3;
+    }
+}

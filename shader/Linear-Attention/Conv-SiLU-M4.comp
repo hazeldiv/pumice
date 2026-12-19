@@ -1,0 +1,81 @@
+#version 450
+#define SNAP_ROWS 3
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Dimensions { uint M; uint kOff; uint vOff; uint zqkv; uint realM; } dims;
+
+layout(set = 0, binding = 0) buffer qBuffer { float q[]; };
+layout(set = 0, binding = 1) buffer kBuffer { float k[]; };
+layout(set = 0, binding = 2) buffer vBuffer { float v[]; };
+layout(set = 0, binding = 3) readonly restrict buffer convBuffer { float conv[]; };
+layout(set = 0, binding = 4) buffer histBuffer { float hist[]; };
+layout(set = 0, binding = 5) writeonly restrict buffer SnapBuffer { float snap[]; };
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    uint K_OFF = dims.kOff;
+    uint V_OFF = dims.vOff;
+    uint ZQKV = dims.zqkv;
+    if (c >= ZQKV) return;
+
+    float w0 = conv[c * 4 + 0];
+    float w1 = conv[c * 4 + 1];
+    float w2 = conv[c * 4 + 2];
+    float w3 = conv[c * 4 + 3];
+
+    float h0 = hist[0 * ZQKV + c];
+    float h1 = hist[1 * ZQKV + c];
+    float h2 = hist[2 * ZQKV + c];
+
+    uint stride;
+    uint off;
+    if (c < K_OFF) {
+        stride = K_OFF;
+        off = c;
+    } else if (c < V_OFF) {
+        stride = K_OFF;
+        off = c - K_OFF;
+    } else {
+        stride = ZQKV - V_OFF;
+        off = c - V_OFF;
+    }
+
+    uint steps = min(dims.M, dims.realM);
+    for (uint m = 0; m < steps; m++) {
+        float cur;
+        if (c < K_OFF) {
+            cur = q[m * stride + off];
+        } else if (c < V_OFF) {
+            cur = k[m * stride + off];
+        } else {
+            cur = v[m * stride + off];
+        }
+
+        float z = w0 * h2 + w1 * h1 + w2 * h0 + w3 * cur;
+        float y = z / (1.0 + exp(-z));
+
+        if (c < K_OFF) {
+            q[m * stride + off] = y;
+        } else if (c < V_OFF) {
+            k[m * stride + off] = y;
+        } else {
+            v[m * stride + off] = y;
+        }
+
+        h2 = h1;
+        h1 = h0;
+        h0 = cur;
+
+        if (m < SNAP_ROWS) {
+            uint base = m * 3u * ZQKV + c;
+            snap[base] = h0;
+            snap[base + ZQKV] = h1;
+            snap[base + 2u * ZQKV] = h2;
+        }
+    }
+
+    hist[0 * ZQKV + c] = h0;
+    hist[1 * ZQKV + c] = h1;
+    hist[2 * ZQKV + c] = h2;
+}

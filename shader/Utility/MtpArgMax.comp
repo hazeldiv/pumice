@@ -1,5 +1,5 @@
 #version 450
-#define TS 256
+#define TS 1024
 
 layout(local_size_x = TS, local_size_y = 1, local_size_z = 1) in;
 

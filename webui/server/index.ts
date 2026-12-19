@@ -213,7 +213,7 @@ app.post("/api/chat", async (req, res) => {
     presencePenalty: Number(sp.presencePenalty ?? 0),
     seed: Number(sp.seed ?? 0),
     mtp: Boolean(sp.mtp ?? false),
-    mtpK: Math.max(1, Math.min(8, Math.floor(Number(sp.mtpK ?? 3)))),
+    mtpK: Math.max(0, Math.min(8, Math.floor(Number(sp.mtpK ?? 3)))),
   };
   const maxNew = Number(body.maxNew ?? 1024);
 

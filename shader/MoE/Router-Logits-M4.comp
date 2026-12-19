@@ -1,0 +1,58 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#define TS 256
+#define MR 4
+#define CHUNKS 32
+#define MAX_VEC 16
+
+layout(local_size_x = TS, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint K; uint N; uint M; } p;
+
+layout(set = 0, binding = 0) readonly restrict buffer Act { vec4 x[]; };
+layout(set = 0, binding = 1) readonly restrict buffer RouterW { uvec4 w[]; };
+layout(set = 0, binding = 2) writeonly restrict buffer Partials { float part[]; };
+
+shared vec4 xs[MR][MAX_VEC];
+
+void main() {
+    uint chunk = gl_WorkGroupID.x;
+    uint e = gl_LocalInvocationID.x;
+    uint kblocks = p.K / 8u;
+    uint perChunk = kblocks / CHUNKS;
+    uint g0 = chunk * perChunk;
+    uint g1 = g0 + perChunk;
+    if (g1 > kblocks) g1 = kblocks;
+    uint nvec = (g1 - g0) * 2u;
+    uint kvec = p.K / 4u;
+    uint xbase = g0 * 2u;
+
+    for (uint i = e; i < MR * nvec; i += TS) {
+        uint row = i / nvec;
+        uint vi = i - row * nvec;
+        xs[row][vi] = (row < p.M) ? x[row * kvec + xbase + vi] : vec4(0.0);
+    }
+    barrier();
+    if (e >= p.N) return;
+
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    float acc2 = 0.0;
+    float acc3 = 0.0;
+    for (uint g = g0; g < g1; g++) {
+        uvec4 raw = w[g * p.N + e];
+        vec4 w0 = vec4(unpackHalf2x16(raw.x), unpackHalf2x16(raw.y));
+        vec4 w1 = vec4(unpackHalf2x16(raw.z), unpackHalf2x16(raw.w));
+        uint vi = (g - g0) * 2u;
+        acc0 += dot(xs[0][vi], w0) + dot(xs[0][vi + 1u], w1);
+        acc1 += dot(xs[1][vi], w0) + dot(xs[1][vi + 1u], w1);
+        acc2 += dot(xs[2][vi], w0) + dot(xs[2][vi + 1u], w1);
+        acc3 += dot(xs[3][vi], w0) + dot(xs[3][vi + 1u], w1);
+    }
+    uint stride = MR * p.N;
+    part[chunk * stride + e] = acc0;
+    part[chunk * stride + p.N + e] = acc1;
+    part[chunk * stride + 2u * p.N + e] = acc2;
+    part[chunk * stride + 3u * p.N + e] = acc3;
+}

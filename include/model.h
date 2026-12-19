@@ -13,6 +13,7 @@
 #define MODEL_MAX_PLE_HEADS 32
 #define MTP_MAX_DRAFTS 8
 #define MTP_MAX_GROUP_TOKENS 16
+#define MTP_SNAP_ROWS 3
 
 typedef enum {
     ARCH_QWEN35,

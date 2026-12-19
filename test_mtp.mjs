@@ -101,6 +101,12 @@ async function main() {
     const on = await gen(e1, ids, greedy, true, 10, k);
     check(`draft k=${k}`, eq(off.out, on.out) && on.out.length === 10, JSON.stringify(on.out));
   }
+  {
+    const off = await gen(e1, ids, greedy, false, 10);
+    const on = await gen(e1, ids, greedy, true, 10, 0);
+    check("auto draft depth k=0", eq(off.out, on.out) && on.out.length === 10 && on.stats.mtpProposed > 0,
+      JSON.stringify(on.out));
+  }
 
   const after1 = addon.engineInfo(e1);
   check("LFRU cache active", after1.mtpSwaps > 0, `swaps=${after1.mtpSwaps} ramHits=${after1.mtpRamHits}`);

@@ -228,18 +228,28 @@ model_state createState(session s, const model_config* spec, int maxM, int vocab
         st.mtpRng = createBufferNamed(s.dev.device, s.dev.physicalDevice, &rngInit, sizeof(uint32_t), MEMORY_RAM, "mtpRng");
         st.stateBakS = (buffer*)calloc((size_t)totalLayers, sizeof(buffer));
         st.convBak = (buffer*)calloc((size_t)totalLayers, sizeof(buffer));
+        st.stateSnap = (buffer*)calloc((size_t)totalLayers, sizeof(buffer));
+        st.convSnap = (buffer*)calloc((size_t)totalLayers, sizeof(buffer));
         for (int L = 0; L < totalLayers; L++) {
             if (spec->layers[L].attn.type == ATTENTION_DELTA) {
-                st.stateBakS[L] = createZeroed(s, (int64_t)sizeof(float) * d->nV * d->dim * d->dim, "stateBakS");
-                st.convBak[L] = createZeroed(s, (int64_t)sizeof(float) * d->convHist * d->zqkvN, "convBak");
+                int64_t stateFloats = (int64_t)d->nV * d->dim * d->dim;
+                int64_t convFloats = (int64_t)d->convHist * d->zqkvN;
+                st.stateBakS[L] = createZeroed(s, (int64_t)sizeof(float) * stateFloats, "stateBakS");
+                st.convBak[L] = createZeroed(s, (int64_t)sizeof(float) * convFloats, "convBak");
+                st.stateSnap[L] = createZeroed(s, (int64_t)sizeof(float) * MTP_SNAP_ROWS * stateFloats, "stateSnap");
+                st.convSnap[L] = createZeroed(s, (int64_t)sizeof(float) * MTP_SNAP_ROWS * convFloats, "convSnap");
                 releaseStaging(s.dev.device, &st.stateBakS[L]);
                 releaseStaging(s.dev.device, &st.convBak[L]);
+                releaseStaging(s.dev.device, &st.stateSnap[L]);
+                releaseStaging(s.dev.device, &st.convSnap[L]);
             }
         }
         if (d->hasEngram) {
             int convHistLen = (d->pleConvKernel - 1) * d->pleConvDilation;
             st.mtpPleBak = createZeroed(s, (int64_t)sizeof(float) * convHistLen * d->resN, "pleConvBak");
+            st.mtpPleSnap = createZeroed(s, (int64_t)sizeof(float) * MTP_SNAP_ROWS * convHistLen * d->resN, "pleSnap");
             releaseStaging(s.dev.device, &st.mtpPleBak);
+            releaseStaging(s.dev.device, &st.mtpPleSnap);
         }
     }
 
@@ -336,7 +346,20 @@ void destroyState(session s, model_state* st) {
         free(st->stateBakS);
         free(st->convBak);
     }
+    if (st->stateSnap != NULL) {
+        for (int L = 0; L < st->layerCount; L++) {
+            if (st->stateSnap[L].buffer != VK_NULL_HANDLE) destroyBuffer(s.dev.device, st->stateSnap[L]);
+        }
+        free(st->stateSnap);
+    }
+    if (st->convSnap != NULL) {
+        for (int L = 0; L < st->layerCount; L++) {
+            if (st->convSnap[L].buffer != VK_NULL_HANDLE) destroyBuffer(s.dev.device, st->convSnap[L]);
+        }
+        free(st->convSnap);
+    }
     destroyBuffer(s.dev.device, st->mtpPleBak);
+    destroyBuffer(s.dev.device, st->mtpPleSnap);
     free(st->layerBufs);
     destroyBuffer(s.dev.device, st->position);
     destroyBuffer(s.dev.device, st->tokenIds);

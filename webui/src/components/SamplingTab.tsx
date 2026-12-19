@@ -68,8 +68,15 @@ export function SamplingTab({ state, onChange, onReset }: Props) {
 
       {state.mtp && (
         <div className="panel">
-          <Num label="Draft tokens (k)" value={state.mtpK} min={1} max={8}
-            onChange={(v) => onChange({ mtpK: Math.max(1, Math.min(8, Math.floor(v))) })} />
+          <label className="check">
+            <input type="checkbox" checked={state.mtpK === 0}
+              onChange={(e) => onChange({ mtpK: e.target.checked ? 0 : 3 })} />
+            Auto draft depth
+          </label>
+          {state.mtpK !== 0 && (
+            <Num label="Draft tokens (k)" value={state.mtpK} min={1} max={8}
+              onChange={(v) => onChange({ mtpK: Math.max(1, Math.min(8, Math.floor(v))) })} />
+          )}
         </div>
       )}
 

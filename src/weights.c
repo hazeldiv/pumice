@@ -1983,54 +1983,126 @@ typedef struct {
     int ok;
 } engramTask;
 
-static DWORD WINAPI engramThread(LPVOID p) {
-    engramTask* j = (engramTask*)p;
-    FILE* f = fopen(j->t->path, "rb");
-    if (f == NULL) {
-        j->ok = 0;
-        return 0;
+typedef struct { void* p; int id; } engramWorkerArg;
+
+typedef struct {
+    engramTask tasks[8];
+    HANDLE start[8];
+    HANDLE done[8];
+    HANDLE threads[8];
+    FILE* files[8];
+    engramWorkerArg args[8];
+    int count;
+    int stop;
+} engramPool;
+
+static DWORD WINAPI engramPoolWorker(LPVOID argp) {
+    engramWorkerArg* arg = (engramWorkerArg*)argp;
+    engramPool* pool = (engramPool*)arg->p;
+    int id = arg->id;
+    for (;;) {
+        WaitForSingleObject(pool->start[id], INFINITE);
+        if (pool->stop) break;
+        engramTask* j = &pool->tasks[id];
+        if (pool->files[id] == NULL) pool->files[id] = fopen(j->t->path, "rb");
+        FILE* f = pool->files[id];
+        int ok = f != NULL;
+        if (ok) {
+            for (int c = j->first; c < j->last; c++) {
+                if (!engramDecodeRow(j->t, f, j->rows[c], j->out + (size_t)c * j->t->dim)) {
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+        j->ok = ok;
+        SetEvent(pool->done[id]);
     }
-    j->ok = 1;
-    for (int c = j->first; c < j->last; c++) {
-        if (!engramDecodeRow(j->t, f, j->rows[c], j->out + (size_t)c * j->t->dim)) {
-            j->ok = 0;
-            break;
+    return 0;
+}
+
+static void engramPoolClose(engramPool* pool, int threads, int events) {
+    pool->stop = 1;
+    for (int i = 0; i < threads; i++) {
+        if (pool->start[i] != NULL) SetEvent(pool->start[i]);
+    }
+    for (int i = 0; i < threads; i++) {
+        if (pool->threads[i] != NULL) {
+            WaitForSingleObject(pool->threads[i], INFINITE);
+            CloseHandle(pool->threads[i]);
+        }
+        if (pool->files[i] != NULL) fclose(pool->files[i]);
+    }
+    for (int i = 0; i < events; i++) {
+        if (pool->start[i] != NULL) CloseHandle(pool->start[i]);
+        if (pool->done[i] != NULL) CloseHandle(pool->done[i]);
+    }
+}
+
+static engramPool* engramPoolGet(engram_table* t) {
+    if (t->pool != NULL) return (engramPool*)t->pool;
+    engramPool* pool = (engramPool*)calloc(1, sizeof(engramPool));
+    if (pool == NULL) return NULL;
+    for (int i = 0; i < 8; i++) {
+        pool->start[i] = CreateEventA(NULL, FALSE, FALSE, NULL);
+        pool->done[i] = CreateEventA(NULL, FALSE, FALSE, NULL);
+        if (pool->start[i] == NULL || pool->done[i] == NULL) {
+            engramPoolClose(pool, 0, i + 1);
+            free(pool);
+            return NULL;
         }
     }
-    fclose(f);
-    return 0;
+    for (int i = 0; i < 8; i++) {
+        pool->args[i].p = pool;
+        pool->args[i].id = i;
+        pool->threads[i] = CreateThread(NULL, 0, engramPoolWorker, &pool->args[i], 0, NULL);
+        if (pool->threads[i] == NULL) {
+            engramPoolClose(pool, i, 8);
+            free(pool);
+            return NULL;
+        }
+        pool->count = i + 1;
+    }
+    t->pool = pool;
+    return pool;
+}
+
+static void engramPoolDestroy(engram_table* t) {
+    engramPool* pool = (engramPool*)t->pool;
+    if (pool == NULL) return;
+    engramPoolClose(pool, pool->count, 8);
+    free(pool);
+    t->pool = NULL;
 }
 
 int engramReadRowsParallel(engram_table* t, const int64_t* rows, int count, float* out, int threads) {
     if (t->f == NULL) return 0;
     if (t->path[0] == '\0' || threads < 2 || count < 4) return engramReadRows(t, rows, count, out);
-    enum { MAXT = 8 };
-    if (threads > MAXT) threads = MAXT;
-    engramTask tasks[MAXT];
-    HANDLE handles[MAXT];
-    int used = 0;
+    if (threads > 8) threads = 8;
+    engramPool* pool = engramPoolGet(t);
+    if (pool == NULL || pool->count < 2) return engramReadRows(t, rows, count, out);
+    if (threads > pool->count) threads = pool->count;
     int per = (count + threads - 1) / threads;
-    for (int i = 0; i < threads && i * per < count; i++) {
+    int used = 0;
+    for (int i = 0; i < threads; i++) {
         int first = i * per;
+        if (first >= count) break;
         int last = first + per;
         if (last > count) last = count;
-        tasks[used].t = t;
-        tasks[used].rows = rows;
-        tasks[used].out = out;
-        tasks[used].first = first;
-        tasks[used].last = last;
-        tasks[used].ok = 0;
-        handles[used] = CreateThread(NULL, 0, engramThread, &tasks[used], 0, NULL);
-        if (handles[used] == NULL) engramThread(&tasks[used]);
+        engramTask* j = &pool->tasks[i];
+        j->t = t;
+        j->rows = rows;
+        j->out = out;
+        j->first = first;
+        j->last = last;
+        j->ok = 0;
         used++;
     }
+    for (int i = 0; i < used; i++) SetEvent(pool->start[i]);
     int ok = 1;
     for (int i = 0; i < used; i++) {
-        if (handles[i] != NULL) {
-            WaitForSingleObject(handles[i], INFINITE);
-            CloseHandle(handles[i]);
-        }
-        if (!tasks[i].ok) ok = 0;
+        WaitForSingleObject(pool->done[i], INFINITE);
+        if (!pool->tasks[i].ok) ok = 0;
     }
     return ok;
 }
@@ -3294,6 +3366,7 @@ void destroyWeights(session s, model_weights* w) {
         free(w->pleNormQuery);
         free(w->pleNormConv);
     }
+    if (w->engram.pool != NULL) engramPoolDestroy(&w->engram);
     if (w->engram.f != NULL) fclose(w->engram.f);
     free(w->layerBufs);
     free(w->tensorBufs);

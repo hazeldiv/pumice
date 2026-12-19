@@ -685,7 +685,7 @@ void engineSetMtp(engine* e, int enabled, int draftK) {
         return;
     }
     e->mtpEnabled = enabled ? 1 : 0;
-    if (draftK < 1) draftK = 1;
+    if (draftK < 0) draftK = 0;
     if (draftK > MTP_MAX_DRAFTS) draftK = MTP_MAX_DRAFTS;
     e->draftK = draftK;
     if (e->g != NULL) generatorSetMtp(e->g, e->mtpEnabled, e->draftK);

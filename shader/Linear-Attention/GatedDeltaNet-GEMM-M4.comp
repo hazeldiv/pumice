@@ -1,0 +1,208 @@
+﻿#version 450
+#define TS 4
+#define THREADS 256
+#define DIM 128
+#define SNAP_ROWS 3
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform Dimensions { uint M; uint nV; uint nQk; uint realM; uint act; } param;
+
+layout(set = 0, binding = 0) readonly buffer QBuffer { float Q[]; };
+layout(set = 0, binding = 1) readonly buffer KBuffer { float K[]; };
+layout(set = 0, binding = 2) readonly buffer VBuffer { float V[]; };
+layout(set = 0, binding = 3) readonly buffer ARawBuffer { float aRaw[]; };
+layout(set = 0, binding = 4) readonly buffer BRawBuffer { float bRaw[]; };
+layout(set = 0, binding = 5) buffer StateBuffer { float S[]; };
+layout(set = 0, binding = 6) buffer YGatedBuffer { float yGated[]; };
+layout(set = 0, binding = 7) readonly restrict buffer ZBuffer { float z[]; };
+layout(set = 0, binding = 8) readonly restrict buffer WeightBuffer { float wnorm[]; };
+layout(set = 0, binding = 9) readonly restrict buffer ALogBuffer { float aLog[]; };
+layout(set = 0, binding = 10) readonly restrict buffer DtBiasBuffer { float dtBias[]; };
+layout(set = 0, binding = 11) writeonly restrict buffer StateSnap { float snap[]; };
+
+shared float Ks[TS][DIM];
+shared float Qs[TS][DIM];
+shared float k_inv_sh[TS];
+shared float q_inv_sh[TS];
+shared float Dk[TS][TS];
+shared float Dq[TS][TS];
+shared float delta[TS][DIM];
+shared float g_sh[TS];
+shared float beta_sh[TS];
+shared float G[TS + 1];
+shared float decay_sh[TS];
+shared float upd_coef[TS];
+shared float skv[DIM];
+shared float sqv[DIM];
+shared float y_sh[DIM];
+shared float yinv;
+
+void main() {
+    uint tid = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x;
+    uint qk = h * param.nQk / param.nV;
+
+    uint numChunks = (param.M + TS - 1u) / TS;
+    uint snapRows = param.realM > 1u ? min(SNAP_ROWS, param.realM - 1u) : 0u;
+
+    for (uint ch = 0; ch < numChunks; ch++) {
+        uint mBase = ch * TS;
+
+        if (tid == 0u) {
+            for (uint m = 0; m < TS; m++) {
+                uint row = mBase + m;
+                if (row < param.realM && row < param.M) {
+                    float a = aRaw[row * param.nV + h];
+                    float b = bRaw[row * param.nV + h];
+                    g_sh[m] = -exp(aLog[h]) * log(1.0 + exp(a + dtBias[h]));
+                    beta_sh[m] = 1.0 / (1.0 + exp(-b));
+                } else {
+                    g_sh[m] = 0.0;
+                    beta_sh[m] = 0.0;
+                }
+            }
+            G[0] = 0.0;
+            for (uint m = 0; m < TS; m++) G[m + 1] = G[m] + g_sh[m];
+            for (uint m = 0; m < TS; m++) {
+                decay_sh[m] = exp(g_sh[m]);
+                upd_coef[m] = exp(G[TS] - G[m + 1]);
+            }
+        }
+        barrier();
+
+        for (uint i = tid; i < TS * DIM; i += THREADS) {
+            uint m = i / DIM;
+            uint d = i % DIM;
+            uint row = mBase + m;
+            if (row < param.realM && row < param.M) {
+                Ks[m][d] = K[row * (param.nQk * DIM) + qk * DIM + d];
+                Qs[m][d] = Q[row * (param.nQk * DIM) + qk * DIM + d];
+            } else {
+                Ks[m][d] = 0.0;
+                Qs[m][d] = 0.0;
+            }
+        }
+        barrier();
+
+        if (tid < TS) {
+            float ksum = 0.0;
+            float qsum = 0.0;
+            for (uint d = 0; d < DIM; d++) {
+                ksum += Ks[tid][d] * Ks[tid][d];
+                qsum += Qs[tid][d] * Qs[tid][d];
+            }
+            k_inv_sh[tid] = inversesqrt(ksum + 1e-6);
+            q_inv_sh[tid] = inversesqrt(qsum + 1e-6) * (1.0 / sqrt(float(DIM)));
+        }
+        barrier();
+
+        for (uint i = tid; i < TS * DIM; i += THREADS) {
+            uint m = i / DIM;
+            uint d = i % DIM;
+            Ks[m][d] = Ks[m][d] * k_inv_sh[m];
+            Qs[m][d] = Qs[m][d] * q_inv_sh[m];
+        }
+        barrier();
+
+        if (tid < TS * TS) {
+            uint r = tid / TS;
+            uint c = tid % TS;
+            float dk = 0.0;
+            float dq = 0.0;
+            for (uint d = 0; d < DIM; d += 4) {
+                vec4 kj = vec4(Ks[r][d], Ks[r][d + 1], Ks[r][d + 2], Ks[r][d + 3]);
+                vec4 km = vec4(Ks[c][d], Ks[c][d + 1], Ks[c][d + 2], Ks[c][d + 3]);
+                dk += dot(kj, km);
+                vec4 qm = vec4(Qs[c][d], Qs[c][d + 1], Qs[c][d + 2], Qs[c][d + 3]);
+                dq += dot(kj, qm);
+            }
+            Dk[r][c] = dk;
+            Dq[r][c] = dq;
+        }
+        barrier();
+
+        for (uint m = 0; m < TS; m++) {
+            uint row = mBase + m;
+            if (tid < DIM) {
+                uint i = tid;
+                float sk = 0.0;
+                float sq = 0.0;
+                for (uint d = 0; d < DIM; d += 4) {
+                    vec4 sv = vec4(S[h * (DIM * DIM) + i * DIM + d],
+                                   S[h * (DIM * DIM) + i * DIM + d + 1],
+                                   S[h * (DIM * DIM) + i * DIM + d + 2],
+                                   S[h * (DIM * DIM) + i * DIM + d + 3]);
+                    vec4 km = vec4(Ks[m][d], Ks[m][d + 1], Ks[m][d + 2], Ks[m][d + 3]);
+                    sk += dot(sv, km);
+                    vec4 qm = vec4(Qs[m][d], Qs[m][d + 1], Qs[m][d + 2], Qs[m][d + 3]);
+                    sq += dot(sv, qm);
+                }
+                skv[i] = sk;
+                sqv[i] = sq;
+            }
+            barrier();
+
+            if (tid < DIM) {
+                uint i = tid;
+                float Gcur = G[m + 1];
+                float ecur = exp(Gcur);
+                float p = 0.0;
+                float qc = 0.0;
+                for (uint j = 0; j < m; j++) {
+                    float e = exp(Gcur - G[j + 1]);
+                    float bj = beta_sh[j];
+                    float dj = delta[j][i];
+                    p += e * bj * Dk[j][m] * dj;
+                    qc += e * bj * Dq[j][m] * dj;
+                }
+                float vm = (row < param.realM && row < param.M) ? V[row * (param.nV * DIM) + h * DIM + i] : 0.0;
+                float dv = vm - ecur * skv[i] - p;
+                delta[m][i] = dv;
+                float ym = ecur * sqv[i] + qc + beta_sh[m] * dv * Dq[m][m];
+                y_sh[i] = ym;
+            }
+            barrier();
+            if (tid == 0u) {
+                float tot = 0.0;
+                for (uint d = 0; d < DIM; d++) tot += y_sh[d] * y_sh[d];
+                yinv = inversesqrt(tot / float(DIM) + 1e-6);
+            }
+            barrier();
+            if (tid < DIM) {
+                uint gi = row * (param.nV * DIM) + h * DIM + tid;
+                if (row < param.realM && row < param.M) {
+                    float zv = z[gi];
+                    float gv = (param.act == 1u) ? (1.0 / (1.0 + exp(-zv))) : (zv / (1.0 + exp(-zv)));
+                    yGated[gi] = y_sh[tid] * yinv * wnorm[tid] * gv;
+                } else if (row < param.M) {
+                    yGated[gi] = 0.0;
+                }
+            }
+            barrier();
+        }
+
+        for (uint idx = tid; idx < DIM * DIM; idx += THREADS) {
+            uint i = idx / DIM;
+            uint d = idx % DIM;
+            float acc = 0.0;
+            float eT = exp(G[TS]);
+            for (uint m = 0; m < TS; m++) {
+                acc += upd_coef[m] * beta_sh[m] * delta[m][i] * Ks[m][d];
+            }
+            uint sbase = h * (DIM * DIM);
+            float s_old = S[sbase + i * DIM + d];
+            S[sbase + i * DIM + d] = eT * s_old + acc;
+            if (ch == 0u && snapRows > 0u) {
+                float cur = s_old;
+                uint stride = param.nV * (DIM * DIM);
+                for (uint r = 0u; r < snapRows; r++) {
+                    cur = decay_sh[r] * cur + beta_sh[r] * delta[r][i] * Ks[r][d];
+                    snap[r * stride + sbase + idx] = cur;
+                }
+            }
+        }
+        barrier();
+    }
+}
+

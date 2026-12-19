@@ -34,7 +34,7 @@ const DEFAULT_FORM: ModelForm = {
 const DEFAULT_SAMPLING: SamplingState = {
   enabled: false,
   mtp: false,
-  mtpK: 3,
+  mtpK: 0,
   temperature: 0.6,
   topK: 20,
   topP: 0.95,

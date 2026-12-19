@@ -110,8 +110,11 @@ typedef struct model_state {
     buffer mtpStateBak;
     buffer mtpConvBak;
     buffer mtpPleBak;
+    buffer mtpPleSnap;
     buffer* stateBakS;
     buffer* convBak;
+    buffer* stateSnap;
+    buffer* convSnap;
     buffer sampleParams;
     buffer sampleHistory;
     buffer sampleRng;

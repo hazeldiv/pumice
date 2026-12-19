@@ -359,8 +359,9 @@ static void generateExecute(napi_env env, void* data) {
     (void)env;
     generateJob* job = (generateJob*)data;
     if (job->mtpFlag != -2) {
-        engineSetMtp(job->e, job->mtpFlag, job->mtpK > 0 ? job->mtpK : 3);
-    } else if (job->mtpK > 0) {
+        int k = job->mtpK < 0 ? 3 : job->mtpK;
+        engineSetMtp(job->e, job->mtpFlag, k);
+    } else if (job->mtpK >= 0) {
         engineSetMtp(job->e, 1, job->mtpK);
     }
     engineGenerate(job->e, job->prompt, job->promptCount, &job->params, job->seed, job->maxNew,

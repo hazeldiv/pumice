@@ -1,0 +1,76 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#define TS 16
+#define MR 4
+#define THREADS MR * TS
+
+layout(local_size_x = TS, local_size_y = MR, local_size_z = 1) in;
+
+layout(push_constant) uniform P { uint ctxLen; uint qOff; uint mRows; uint headBase; uint maxCtx; uint kvHeads; uint qDim; uint kvRows; uint gqa; } param;
+
+layout(set = 0, binding = 0) readonly restrict buffer S { float16_t s[]; };
+layout(set = 0, binding = 1) readonly restrict buffer V { uint8_t value[]; };
+layout(set = 0, binding = 2) readonly restrict buffer VS { float vscale[]; };
+layout(set = 0, binding = 3) readonly restrict buffer VZ { float vzero[]; };
+layout(set = 0, binding = 4) writeonly restrict buffer O { float y[]; };
+layout(set = 0, binding = 5) readonly restrict buffer SmSum { float smSum[]; };
+
+shared vec4 Vsub[TS][TS + 1];
+shared float p_sh[MR][TS + 1];
+
+void main() {
+    uint HEAD_DIM = 256u;
+    uint KV_HEADS = param.kvHeads;
+    uint Q_DIM = param.qDim;
+    uint KV_TOTAL_ROWS = param.kvRows;
+    uint MAXCTX = param.maxCtx;
+    uint row = gl_LocalInvocationID.y;
+    uint col = gl_LocalInvocationID.x;
+    uint tid = row * TS + col;
+    uint tiles = param.mRows / MR;
+    uint mtile = gl_WorkGroupID.y % tiles;
+    uint hL = gl_WorkGroupID.y / tiles;
+    uint head = param.headBase + hL;
+    uint kvh = head / param.gqa;
+    uint mGlobal = mtile * MR + row;
+    uint nBase = gl_WorkGroupID.x * (TS * 4u);
+    uint pRow = (hL * param.mRows + mGlobal) * MAXCTX;
+
+    vec4 oacc = vec4(0.0);
+
+    uint ctxTiles = param.ctxLen / TS;
+    for (uint c = 0; c < ctxTiles; c++) {
+        if (tid < MR * 4u) {
+            uint m = tid / 4u;
+            uint kv = tid % 4u;
+            uint base = (hL * param.mRows + mtile * MR + m) * MAXCTX + c * TS + kv * 4u;
+            p_sh[m][kv * 4u]      = float(s[base]);
+            p_sh[m][kv * 4u + 1u] = float(s[base + 1u]);
+            p_sh[m][kv * 4u + 2u] = float(s[base + 2u]);
+            p_sh[m][kv * 4u + 3u] = float(s[base + 3u]);
+        }
+        for (uint i = tid; i < TS * TS; i += THREADS) {
+            uint cd = i / TS;
+            uint tok = i % TS;
+            uint base = (c * TS + tok) * KV_TOTAL_ROWS + kvh * HEAD_DIM + nBase + cd * 4u;
+            float vs = vscale[kvh * MAXCTX + c * TS + tok];
+            float vz = vzero[kvh * MAXCTX + c * TS + tok];
+            Vsub[cd][tok] = vec4(float(uint(value[base])), float(uint(value[base + 1u])), float(uint(value[base + 2u])), float(uint(value[base + 3u]))) * vs - vz;
+        }
+        barrier();
+        #pragma unroll
+        for (uint kk = 0; kk < TS; kk++) {
+            oacc += p_sh[row][kk] * Vsub[col][kk];
+        }
+        barrier();
+    }
+
+    uint d0 = nBase + col * 4u;
+    oacc *= smSum[hL * param.mRows + mGlobal];
+    y[mGlobal * Q_DIM + head * HEAD_DIM + d0]      = oacc.x;
+    y[mGlobal * Q_DIM + head * HEAD_DIM + d0 + 1u] = oacc.y;
+    y[mGlobal * Q_DIM + head * HEAD_DIM + d0 + 2u] = oacc.z;
+    y[mGlobal * Q_DIM + head * HEAD_DIM + d0 + 3u] = oacc.w;
+}

@@ -40,6 +40,7 @@ typedef struct hyper_conn {
 
 typedef struct engram_table {
     FILE* f;
+    void* pool;
     char path[512];
     int64_t dataOffset;
     int64_t rowBytes;
