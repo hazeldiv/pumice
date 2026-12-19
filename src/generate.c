@@ -1364,7 +1364,7 @@ generator* createGenerator(session s, const model_config* spec, const char* weig
         g.expertLast = (uint32_t*)calloc(n, sizeof(uint32_t));
         g.expertLoc = (uint32_t*)calloc(n, sizeof(uint32_t));
         int vramRouted = spec->expertsVram;
-        if (vramRouted > spec->dims.experts - 1) vramRouted = spec->dims.experts - 1;
+        if (vramRouted > spec->dims.experts) vramRouted = spec->dims.experts;
         if (vramRouted < 1) vramRouted = 1;
         for (int L = 0; L < totalLayers; L++) {
             uint32_t* row = g.expertLoc + (size_t)L * (size_t)g.expertsPerLayer;
@@ -2583,7 +2583,7 @@ void generatorExpertLruUpdate(generator* g) {
         for (size_t i = 0; i < total; i++) g->expertFreq[i] >>= 1;
     }
     int vramRouted = g->spec->expertsVram;
-    if (vramRouted > d->experts - 1) vramRouted = d->experts - 1;
+    if (vramRouted > d->experts) vramRouted = d->experts;
     if (vramRouted < 1) vramRouted = 1;
     buffer_swap_range swaps[MODEL_MAX_LAYERS * 4];
     int nswaps = 0;

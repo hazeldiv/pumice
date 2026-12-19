@@ -263,7 +263,7 @@ static int64_t pumice_vram_bytes(const model_config* spec) {
             total += quant_bytes(ly->ffn.q, d->ffnN, d->K);
         } else if (ly->ffn.type == FFN_MOE) {
             int vramExperts = spec->expertsVram;
-            if (vramExperts > d->experts - 1) vramExperts = d->experts - 1;
+            if (vramExperts > d->experts) vramExperts = d->experts;
             if (vramExperts < 1) vramExperts = 1;
             int vramCount = vramExperts + 1;
             QuantType eq = quant_is_q4(ly->ffn.q) ? ly->ffn.q : QUANT_Q4_256;

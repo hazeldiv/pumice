@@ -199,7 +199,7 @@ model_state createState(session s, const model_config* spec, int maxM, int vocab
         uint32_t* mapInit = (uint32_t*)calloc((size_t)totalExpLayers * stride, sizeof(uint32_t));
         uint32_t* hitsInit = (uint32_t*)calloc((size_t)totalExpLayers * stride, sizeof(uint32_t));
         int vramRouted = spec->expertsVram;
-        if (vramRouted > d->experts - 1) vramRouted = d->experts - 1;
+        if (vramRouted > d->experts) vramRouted = d->experts;
         if (vramRouted < 1) vramRouted = 1;
         for (int L = 0; L < totalExpLayers; L++) {
             uint32_t* row = mapInit + (size_t)L * stride;
